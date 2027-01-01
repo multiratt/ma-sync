@@ -15,6 +15,7 @@ import (
 	"github.com/tphakala/go-opus/opus"
 
 	"ma-rocknix/internal/ma"
+	"ma-rocknix/internal/sendspin"
 	"ma-rocknix/internal/store"
 )
 
@@ -385,5 +386,124 @@ func TestPendingSeekMAEventAndWAVNativeSeek(t *testing.T) {
 	}
 	if s0 := int16(binary.LittleEndian.Uint16(buf[0:2])); s0 != 12345 {
 		t.Fatalf("expected sample 12345 after WAV seek to 2s, got %d", s0)
+	}
+}
+
+type countingSink struct {
+	queued  uint32
+	written int
+	cleared int
+	paused  bool
+}
+
+func (s *countingSink) WritePCM(p []byte) error {
+	s.written += len(p)
+	s.queued += uint32(len(p))
+	return nil
+}
+func (s *countingSink) Clear()              { s.cleared++; s.queued = 0 }
+func (s *countingSink) Pause(p bool)        { s.paused = p }
+func (s *countingSink) QueuedBytes() uint32 { return s.queued }
+func (s *countingSink) Close()              {}
+
+func TestCloudTrackSwitchOnActiveStreamAndPartialClear(t *testing.T) {
+	enc, err := opus.NewEncoder(opus.EncoderConfig{
+		SampleRate: 48000,
+		Channels:   2,
+		Bitrate:    96000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcm := make([]int16, 960*2) // 20ms @ 48kHz stereo
+	pktBuf := make([]byte, 4000)
+	n, err := enc.Encode(pcm, pktBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opusPkt := append([]byte(nil), pktBuf[:n]...)
+	opusFmt := sendspin.AudioFormat{Codec: "opus", SampleRate: 48000, Channels: 2, BitDepth: 16}
+
+	// Case 1: Full stream/clear after haltCurrentPlaybackLocked WITHOUT stream/start.
+	sink := &countingSink{}
+	e := &Engine{
+		source:      "cloud",
+		state:       StatePlaying,
+		durS:        200,
+		sink:        sink,
+		localSeekTo: -1,
+		stopCh:      make(chan struct{}),
+		chunkCh:     make(chan queuedChunk, 32),
+		volCmdCh:    make(chan volReq, 4),
+	}
+	e.haltCurrentPlaybackLocked(true)
+	e.mu.Lock()
+	e.source = "cloud"
+	e.state = StateBuffering
+	e.expectingStream = true
+	e.mu.Unlock()
+
+	e.handleStreamClear(0, false)
+
+	e.mu.Lock()
+	awaitingAfterClear := e.awaitingStream
+	gen1 := e.streamGen
+	e.mu.Unlock()
+	if awaitingAfterClear {
+		t.Fatal("expected awaitingStream=false after full stream/clear during track switch")
+	}
+
+	// Feed 10 x 20ms Opus chunks = 200ms (> 140ms seekPrebufferBytes).
+	for i := 0; i < 10; i++ {
+		e.processAudioChunk(queuedChunk{
+			gen: gen1,
+			chunk: sendspin.AudioChunk{
+				TimestampUS: int64(1000 + i*20_000),
+				Data:        opusPkt,
+				Format:      opusFmt,
+			},
+		})
+	}
+	if sink.written == 0 {
+		t.Fatal("expected decoded PCM written to sink on reused active stream")
+	}
+	if sink.paused || e.state != StatePlaying {
+		t.Fatalf("expected sink unpaused & StatePlaying after prebuffer, got paused=%v state=%s written=%d", sink.paused, e.state, sink.written)
+	}
+
+	// Case 2: In-stream partial clear (from_timestamp) only drops OLD-gen chunks >= fromTS.
+	e.mu.Lock()
+	prevGen := e.streamGen
+	e.mu.Unlock()
+	e.handleStreamClear(5000, true)
+
+	before := sink.written
+	// Old-gen chunk >= fromTS must be dropped.
+	e.processAudioChunk(queuedChunk{
+		gen:   prevGen,
+		chunk: sendspin.AudioChunk{TimestampUS: 5000, Data: opusPkt, Format: opusFmt},
+	})
+	if sink.written != before {
+		t.Fatalf("expected old-gen chunk >= fromTS dropped, wrote %d bytes", sink.written-before)
+	}
+	// Old-gen chunk < fromTS must be accepted.
+	e.processAudioChunk(queuedChunk{
+		gen:   prevGen,
+		chunk: sendspin.AudioChunk{TimestampUS: 4999, Data: opusPkt, Format: opusFmt},
+	})
+	if sink.written <= before {
+		t.Fatal("expected old-gen chunk < fromTS accepted")
+	}
+	afterKeep := sink.written
+	// New-gen chunk >= fromTS must be accepted!
+	e.mu.Lock()
+	newGen := e.streamGen
+	e.mu.Unlock()
+	e.processAudioChunk(queuedChunk{
+		gen:   newGen,
+		chunk: sendspin.AudioChunk{TimestampUS: 5000, Data: opusPkt, Format: opusFmt},
+	})
+	if sink.written <= afterKeep {
+		t.Fatal("expected new-gen replacement chunk >= fromTS accepted")
 	}
 }

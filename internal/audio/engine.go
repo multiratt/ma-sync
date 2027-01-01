@@ -123,6 +123,7 @@ type Engine struct {
 	bufferTarget    int
 	trackGen        uint64
 	streamGen       uint64
+	partialClearGen uint64
 	clearFromUS     int64
 	hasClearFrom    bool
 	userStopped     bool
@@ -670,13 +671,75 @@ func (e *Engine) handleStreamStart(fmtInfo sendspin.AudioFormat) {
 	e.notify()
 }
 
+func (e *Engine) initStreamDecoderLocked(fmtInfo sendspin.AudioFormat, startCache bool) error {
+	if fmtInfo.Codec == "" {
+		return fmt.Errorf("empty stream codec")
+	}
+	dec, err := NewStreamDecoder(fmtInfo.Codec, fmtInfo.SampleRate, fmtInfo.Channels, fmtInfo.BitDepth, fmtInfo.CodecHeader)
+	if err != nil {
+		return err
+	}
+	e.streamDec = dec
+	e.codec = fmtInfo.Codec
+	if startCache && e.source == "cloud" && e.cfg != nil && e.cfg.AutoCacheOnPlay && !e.seeking && e.cacheTee == nil && e.queueIndex >= 0 && e.queueIndex < len(e.queue) {
+		tr := e.queue[e.queueIndex]
+		if !tr.IsLocal && (fmtInfo.Codec == "opus" || fmtInfo.Codec == "flac") {
+			if tee, terr := NewCacheTeeWithDuration(e.cfg.TracksCacheDir(), tr.URI, fmtInfo.Codec, fmtInfo.SampleRate, fmtInfo.Channels, fmtInfo.CodecHeader, tr.DurationS); terr == nil {
+				e.cacheTee = tee
+			}
+		}
+	}
+	return nil
+}
+
 func (e *Engine) handleStreamClear(fromTS int64, hasFrom bool) {
 	if hasFrom {
 		e.mu.Lock()
+		ss := e.ssClient
+		wasAwaiting := e.awaitingStream
+		expecting := e.expectingStream
+		src := e.source
+		if wasAwaiting && expecting && src == "cloud" {
+			if e.cacheTee != nil {
+				e.cacheTee.Abort()
+				e.cacheTee = nil
+			}
+			e.streamGen++
+			e.hasClearFrom = false
+			e.awaitingStream = false
+			e.playedBytes = 0
+			e.buffering = true
+			e.bufferedBytes = 0
+			e.bufferTarget = seekPrebufferBytes
+			e.lastChunkAt = time.Now()
+			if e.state != StatePaused {
+				e.state = StateBuffering
+			}
+			if e.streamDec == nil && ss != nil {
+				if af := ss.ActiveFormat(); af.Codec != "" {
+					if derr := e.initStreamDecoderLocked(af, true); derr != nil {
+						logging.Error("AUDIO", "stream/clear(from=%d) decoder init failed: %v", fromTS, derr)
+					}
+				}
+			}
+			sink := e.sink
+			e.mu.Unlock()
+			e.drainChunkCh()
+			if sink != nil {
+				sink.Clear()
+				sink.Pause(true)
+			}
+			logging.Info("AUDIO", "stream/clear(from=%d) during track switch -> ready for new track", fromTS)
+			e.notify()
+			return
+		}
+		prevGen := e.streamGen
+		e.streamGen++
+		e.partialClearGen = prevGen
 		e.clearFromUS = fromTS
 		e.hasClearFrom = true
 		e.mu.Unlock()
-		logging.Debug("AUDIO", "stream/clear from_timestamp=%d", fromTS)
+		logging.Debug("AUDIO", "stream/clear from_timestamp=%d (drop prevGen=%d >= %d)", fromTS, prevGen, fromTS)
 		return
 	}
 	e.drainChunkCh()
@@ -685,6 +748,11 @@ func (e *Engine) handleStreamClear(fromTS int64, hasFrom bool) {
 		e.cacheTee.Abort()
 		e.cacheTee = nil
 	}
+	ss := e.ssClient
+	wasAwaiting := e.awaitingStream
+	expecting := e.expectingStream
+	seeking := e.seeking
+	src := e.source
 	e.streamGen++
 	e.hasClearFrom = false
 	e.playedBytes = 0
@@ -692,7 +760,18 @@ func (e *Engine) handleStreamClear(fromTS int64, hasFrom bool) {
 	e.buffering = true
 	e.bufferedBytes = 0
 	e.bufferTarget = seekPrebufferBytes
-	if e.state != StatePaused && e.source == "cloud" {
+	e.lastChunkAt = time.Now()
+	if src == "cloud" && (wasAwaiting || expecting) {
+		e.awaitingStream = false
+		if ss != nil {
+			if af := ss.ActiveFormat(); af.Codec != "" {
+				if derr := e.initStreamDecoderLocked(af, wasAwaiting && !seeking); derr != nil {
+					logging.Error("AUDIO", "stream/clear decoder init failed: %v", derr)
+				}
+			}
+		}
+	}
+	if e.state != StatePaused && src == "cloud" {
 		e.state = StateBuffering
 	}
 	base := e.seekBasePosS
@@ -702,7 +781,7 @@ func (e *Engine) handleStreamClear(fromTS int64, hasFrom bool) {
 		sink.Clear()
 		sink.Pause(true)
 	}
-	logging.Debug("AUDIO", "stream/clear (full) -> reset buffer (seekBase=%ds target=%dms)", base, seekPrebufferBytes*1000/pcmBytesPerSec)
+	logging.Debug("AUDIO", "stream/clear (full) -> reset buffer (seekBase=%ds target=%dms awaiting=%v)", base, seekPrebufferBytes*1000/pcmBytesPerSec, wasAwaiting)
 	e.notify()
 }
 
@@ -813,11 +892,12 @@ func (e *Engine) audioWorkerLoop() {
 func (e *Engine) processAudioChunk(qc queuedChunk) {
 	ch := qc.chunk
 	e.mu.Lock()
-	if qc.gen != e.streamGen {
-		e.mu.Unlock()
-		return
-	}
-	if e.hasClearFrom && ch.TimestampUS >= e.clearFromUS {
+	if e.hasClearFrom && qc.gen == e.partialClearGen {
+		if ch.TimestampUS >= e.clearFromUS {
+			e.mu.Unlock()
+			return
+		}
+	} else if qc.gen != e.streamGen {
 		e.mu.Unlock()
 		return
 	}
@@ -841,8 +921,43 @@ func (e *Engine) processAudioChunk(qc queuedChunk) {
 	curGen := e.streamGen
 	e.mu.Unlock()
 
-	if source != "cloud" || dec == nil || paused || awaiting || seeking {
+	if source != "cloud" || paused || awaiting || seeking {
 		return
+	}
+	// Lazy decoder safety net if chunks arrive on a reused active stream without stream/start.
+	if dec == nil {
+		if ch.Format.Codec == "" {
+			return
+		}
+		newDec, derr := NewStreamDecoder(ch.Format.Codec, ch.Format.SampleRate, ch.Format.Channels, ch.Format.BitDepth, ch.Format.CodecHeader)
+		if derr != nil {
+			logging.Error("AUDIO", "lazy stream decoder init failed (%s): %v", ch.Format.Codec, derr)
+			return
+		}
+		e.mu.Lock()
+		if e.streamGen != curGen || e.source != "cloud" || e.awaitingStream {
+			e.mu.Unlock()
+			return
+		}
+		if e.streamDec == nil {
+			e.streamDec = newDec
+			e.codec = ch.Format.Codec
+			dec = newDec
+			logging.Info("AUDIO", "lazy-initialized decoder codec=%s rate=%d ch=%d", ch.Format.Codec, ch.Format.SampleRate, ch.Format.Channels)
+			if e.cacheTee == nil && e.cfg != nil && e.cfg.AutoCacheOnPlay && !e.seeking && e.queueIndex >= 0 && e.queueIndex < len(e.queue) {
+				tr := e.queue[e.queueIndex]
+				if !tr.IsLocal && (ch.Format.Codec == "opus" || ch.Format.Codec == "flac") {
+					if ct, cerr := NewCacheTeeWithDuration(e.cfg.TracksCacheDir(), tr.URI, ch.Format.Codec, ch.Format.SampleRate, ch.Format.Channels, ch.Format.CodecHeader, tr.DurationS); cerr == nil {
+						e.cacheTee = ct
+						tee = ct
+					}
+				}
+			}
+		} else {
+			dec = e.streamDec
+			tee = e.cacheTee
+		}
+		e.mu.Unlock()
 	}
 	// Timestamp-aware quality-local check: drop severely late pre-seek chunks (>600ms behind).
 	if tee == nil && !isBuf && ss != nil && ch.TimestampUS > 0 {
@@ -984,7 +1099,8 @@ func (e *Engine) bufferWatchLoop() {
 			if sink != nil {
 				queued = sink.QueuedBytes()
 			}
-			if e.source == "cloud" && e.state == StateBuffering && e.buffering && queued > 0 && !e.lastChunkAt.IsZero() && time.Since(e.lastChunkAt) > 400*time.Millisecond {
+			if e.source == "cloud" && e.state == StateBuffering && e.buffering && queued > 0 &&
+				((e.bufferTarget > 0 && queued >= uint32(e.bufferTarget)) || (!e.lastChunkAt.IsZero() && time.Since(e.lastChunkAt) > 400*time.Millisecond)) {
 				e.buffering = false
 				e.state = StatePlaying
 				unpause = true
@@ -1594,7 +1710,27 @@ func (e *Engine) startCloudTrack(tr store.Track, activePlayer string, gen uint64
 		return
 	}
 	if src == "cloud" && e.awaitingStream {
-		e.state = StateBuffering
+		if e.ssClient != nil && e.ssClient.IsStreamActive() {
+			if af := e.ssClient.ActiveFormat(); af.Codec != "" {
+				e.awaitingStream = false
+				e.buffering = true
+				e.bufferedBytes = 0
+				e.bufferTarget = seekPrebufferBytes
+				e.state = StateBuffering
+				e.lastChunkAt = time.Now()
+				if e.streamDec == nil {
+					if derr := e.initStreamDecoderLocked(af, true); derr != nil {
+						logging.Error("AUDIO", "reuse active stream decoder init failed: %v", derr)
+					} else {
+						logging.Info("AUDIO", "reusing active Sendspin stream codec=%s rate=%d ch=%d", af.Codec, af.SampleRate, af.Channels)
+					}
+				}
+			} else {
+				e.state = StateBuffering
+			}
+		} else {
+			e.state = StateBuffering
+		}
 	} else if src == "remote" {
 		e.state = StatePlaying
 	}

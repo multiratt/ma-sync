@@ -225,6 +225,12 @@ func (c *Client) ActiveFormat() AudioFormat {
 	return c.activeFmt
 }
 
+func (c *Client) IsStreamActive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.streamActive && c.connected
+}
+
 func (c *Client) SetVolume(vol int) {
 	if vol < 0 {
 		vol = 0
