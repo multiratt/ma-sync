@@ -1,6 +1,11 @@
 package ui
 
 import (
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"ma-rocknix/internal/audio"
@@ -58,6 +63,66 @@ func TestRenderAllScreensAndThaiText(t *testing.T) {
 		app.offScr.tab = tab
 		app.render()
 	}
+
+	// Verify all 4 Settings category tabs render cleanly
+	app.openSettings()
+	for tab := 0; tab < 4; tab++ {
+		app.settings.tab = tab
+		app.settings.cursor = 0
+		app.settings.scroll = 0
+		app.render()
+	}
+	// Verify L1/R1 tab cycling in Settings
+	app.settings.tab = 0
+	app.handleSettings(ActionR1)
+	if app.settings.tab != 1 {
+		t.Fatalf("expected R1 to move Settings tab to 1, got %d", app.settings.tab)
+	}
+	app.handleSettings(ActionL1)
+	if app.settings.tab != 0 {
+		t.Fatalf("expected L1 to move Settings tab back to 0, got %d", app.settings.tab)
+	}
+
+	// Verify Now Playing Classic + Full Cover modes (with real cover PNG) & Queue/Controls overlay
+	coverPath := filepath.Join(dir, "cover.png")
+	covImg := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := 0; y < 128; y++ {
+		for x := 0; x < 128; x++ {
+			covImg.SetRGBA(x, y, color.RGBA{uint8(x * 2), uint8(y * 2), 160, 255})
+		}
+	}
+	if f, ferr := os.Create(coverPath); ferr == nil {
+		_ = png.Encode(f, covImg)
+		_ = f.Close()
+	}
+	tr := store.Track{
+		URI: "library://track/1", ItemID: "1", Provider: "library",
+		Name: "เพลงรักในสายฝน", Artist: "ศิลปินไทย", Album: "อัลบั้มทดสอบ",
+		DurationS: 215, Favorite: true, LocalCover: coverPath,
+	}
+	app.engine.PlayQueue([]store.Track{tr}, 0)
+	app.screen = ScreenNowPlaying
+	app.cfg.NowPlayingStyle = "classic"
+	app.render()
+	app.cfg.NowPlayingStyle = "full_art"
+	app.render()
+	// Open Start Queue/Controls overlay and toggle Shuffle & Repeat
+	app.handleNowPlaying(ActionStart)
+	if !app.np.showQueue {
+		t.Fatal("expected Start to open Queue/Controls overlay")
+	}
+	app.render()
+	prevShuf := app.engine.Snapshot().Shuffle
+	app.handleNowPlaying(ActionX)
+	if app.engine.Snapshot().Shuffle == prevShuf {
+		t.Fatal("expected X in overlay to toggle Shuffle")
+	}
+	prevRep := app.engine.Snapshot().RepeatMode
+	app.handleNowPlaying(ActionY)
+	if app.engine.Snapshot().RepeatMode == prevRep {
+		t.Fatal("expected Y in overlay to cycle Repeat")
+	}
+	app.handleNowPlaying(ActionBack)
 
 	// Verify Pocket Lock overlay
 	app.enterPocketLock()

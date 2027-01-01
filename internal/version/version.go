@@ -4,4 +4,4 @@ package version
 // Override at build time via:
 //
 //	-ldflags "-X ma-rocknix/internal/version.AppVersion=0.6.0"
-var AppVersion = "0.6.1"
+var AppVersion = "0.7.0"

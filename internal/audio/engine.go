@@ -73,7 +73,7 @@ const (
 	seekPrebufferBytes = pcmBytesPerSec * 140 / 1000 // 140ms fast post-seek pre-buffer
 	rebufferBytes      = pcmBytesPerSec * 200 / 1000 // 200ms re-buffer on underrun
 	maxSDLQueueBytes   = pcmBytesPerSec * 600 / 1000 // 600ms cap in SDL for tight seek/pos latency
-	chunkQueueCap      = 512                         // ~10s of 20ms Opus / ~20s of FLAC chunks
+	chunkQueueCap      = 2048                        // >40s of 20ms Opus frames — zero dropped head frames
 )
 
 type queuedChunk struct {
@@ -349,6 +349,10 @@ func (e *Engine) computeLivePosLocked() int {
 		return e.posS
 	}
 	if e.source == "cloud" {
+		queuedMS := int64(0)
+		if e.sink != nil {
+			queuedMS = int64(e.sink.QueuedBytes()) * 1000 / int64(pcmBytesPerSec)
+		}
 		// Priority 1: Authoritative Sendspin metadata progress extrapolated via TimeFilter.
 		if e.metaValid {
 			var calcMS int64
@@ -369,6 +373,10 @@ func (e *Engine) computeLivePosLocked() int {
 			} else {
 				calcMS = e.metaPosMS + (time.Since(e.metaLocalAt).Milliseconds()*int64(speed))/1000
 			}
+			calcMS -= queuedMS
+			if calcMS < 0 {
+				calcMS = 0
+			}
 			p := clampDur(int(calcMS / 1000))
 			if e.state == StatePlaying && p < e.lastShownPosS && (e.lastShownPosS-p) <= 2 {
 				p = e.lastShownPosS
@@ -381,6 +389,10 @@ func (e *Engine) computeLivePosLocked() int {
 			pF := e.wsElapsedS
 			if e.state == StatePlaying && e.wsState == "playing" {
 				pF += time.Since(e.wsUpdatedAt).Seconds()
+			}
+			pF -= float64(queuedMS) / 1000.0
+			if pF < 0 {
+				pF = 0
 			}
 			p := clampDur(int(pF))
 			if e.state == StatePlaying && p < e.lastShownPosS && (e.lastShownPosS-p) <= 2 {
@@ -864,17 +876,10 @@ func (e *Engine) handleAudioChunk(ch sendspin.AudioChunk) {
 	e.mu.Lock()
 	qc := queuedChunk{chunk: ch, gen: e.streamGen}
 	e.mu.Unlock()
+	// Never drop head frames (causes speed-up stutter during initial burst and corrupts cache).
 	select {
 	case e.chunkCh <- qc:
-	default:
-		select {
-		case <-e.chunkCh:
-		default:
-		}
-		select {
-		case e.chunkCh <- qc:
-		default:
-		}
+	case <-e.stopCh:
 	}
 }
 
@@ -904,8 +909,6 @@ func (e *Engine) processAudioChunk(qc queuedChunk) {
 	dec := e.streamDec
 	sink := e.sink
 	tee := e.cacheTee
-	ss := e.ssClient
-	isBuf := e.buffering
 	paused := e.state == StatePaused
 	playing := e.state == StatePlaying
 	awaiting := e.awaitingStream
@@ -958,13 +961,6 @@ func (e *Engine) processAudioChunk(qc queuedChunk) {
 			tee = e.cacheTee
 		}
 		e.mu.Unlock()
-	}
-	// Timestamp-aware quality-local check: drop severely late pre-seek chunks (>600ms behind).
-	if tee == nil && !isBuf && ss != nil && ch.TimestampUS > 0 {
-		targetClientUS := ss.ClientTimeUS(ch.TimestampUS)
-		if ss.MonoNowUS()-targetClientUS > 600_000 {
-			return
-		}
 	}
 	if tee != nil {
 		_ = tee.WriteChunk(ch.Data)

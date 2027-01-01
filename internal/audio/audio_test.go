@@ -507,3 +507,37 @@ func TestCloudTrackSwitchOnActiveStreamAndPartialClear(t *testing.T) {
 		t.Fatal("expected new-gen replacement chunk >= fromTS accepted")
 	}
 }
+
+func TestNoChunkDropOnOpusLowBurstAndSDLQueuePosCompensation(t *testing.T) {
+	// 1. Verify 1000-chunk opus_low burst queues with zero drops on chunkQueueCap=2048.
+	e := &Engine{
+		source:      "cloud",
+		state:       StatePlaying,
+		durS:        240,
+		streamGen:   1,
+		metaValid:   true,
+		metaPosMS:   20_000,
+		metaLocalAt: time.Now(),
+		metaSpeed:   1000,
+		sink:        &fakeSink{queued: uint32(1 * pcmBytesPerSec)},
+		localSeekTo: -1,
+		stopCh:      make(chan struct{}),
+		chunkCh:     make(chan queuedChunk, chunkQueueCap),
+		volCmdCh:    make(chan volReq, 4),
+	}
+	if cap(e.chunkCh) != 2048 {
+		t.Fatalf("expected chunkQueueCap=2048, got %d", cap(e.chunkCh))
+	}
+	for i := 0; i < 1000; i++ {
+		e.handleAudioChunk(sendspin.AudioChunk{TimestampUS: int64(i * 20_000), Data: []byte{byte(i)}})
+	}
+	if len(e.chunkCh) != 1000 {
+		t.Fatalf("expected all 1000 burst chunks retained without dropping, got %d", len(e.chunkCh))
+	}
+
+	// 2. Verify computeLivePosLocked subtracts SDL queued audio latency from Sendspin metadata progress.
+	gotPos := e.computeLivePosLocked()
+	if gotPos != 19 {
+		t.Fatalf("expected pos=19s (20s meta - 1s SDL queued), got %ds", gotPos)
+	}
+}

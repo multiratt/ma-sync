@@ -21,7 +21,9 @@ const (
 	DefaultCacheMaxMB     = 4096        // 0 = unlimited
 	DefaultLogMaxSizeKB   = 512
 	DefaultLogLevel       = "normal"
-	DefaultAutoScreenOffS = 0 // 0 = off
+	DefaultHomeLayout       = "grid"
+	DefaultNowPlayingStyle  = "classic"
+	DefaultAutoScreenOffS   = 0 // 0 = off
 )
 
 // Config holds MA-Sync persistent settings stored in config.json.
@@ -51,6 +53,7 @@ type Config struct {
 	ActivePlayerName  string `json:"active_player_name,omitempty"`
 
 	HomeLayout        string `json:"home_layout"`         // "grid" | "list"
+	NowPlayingStyle   string `json:"now_playing_style,omitempty"` // "classic" | "full_art"
 	ButtonLayout      string `json:"button_layout"`       // "auto" | "nintendo" | "xbox"
 	CustomMenuKeycode int    `json:"custom_menu_keycode"` // 0 = Auto all special keys
 	ShowHeaderClock   bool   `json:"show_header_clock"`
@@ -152,6 +155,7 @@ func Default(appDir string) *Config {
 		Shuffle:           false,
 		RepeatMode:        "off",
 		HomeLayout:        "grid",
+		NowPlayingStyle:   DefaultNowPlayingStyle,
 		ButtonLayout:      "auto",
 		CustomMenuKeycode: 0,
 		ShowHeaderClock:   true,
@@ -232,6 +236,9 @@ func (c *Config) normalize() {
 	}
 	if c.HomeLayout != "list" {
 		c.HomeLayout = "grid"
+	}
+	if c.NowPlayingStyle != "full_art" {
+		c.NowPlayingStyle = DefaultNowPlayingStyle
 	}
 	switch c.ButtonLayout {
 	case "nintendo", "xbox":

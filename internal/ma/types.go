@@ -220,7 +220,7 @@ type Event struct {
 }
 
 // BestImageURL resolves the best cover URL usable via the Music Assistant webserver.
-// MA 2.11+ requires /imageproxy/<proxy_id>?size=256 (only 0, 80, 160, 256, 512, 1024 are allowed).
+// MA 2.11+ requires /imageproxy/<proxy_id>?size=512 (only 0, 80, 160, 256, 512, 1024 are allowed).
 func BestImageURL(baseURL string, direct *MediaImage, meta MediaMetadata) string {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	pick := func(img *MediaImage) string {
@@ -228,7 +228,7 @@ func BestImageURL(baseURL string, direct *MediaImage, meta MediaMetadata) string
 			return ""
 		}
 		if pid := strings.TrimSpace(img.ProxyID); pid != "" && baseURL != "" {
-			return fmt.Sprintf("%s/imageproxy/%s?size=256", baseURL, url.PathEscape(pid))
+			return fmt.Sprintf("%s/imageproxy/%s?size=512", baseURL, url.PathEscape(pid))
 		}
 		p := strings.TrimSpace(img.Path)
 		if p == "" {
@@ -239,7 +239,7 @@ func BestImageURL(baseURL string, direct *MediaImage, meta MediaMetadata) string
 				return p
 			}
 			if baseURL != "" && img.Provider != "" {
-				return fmt.Sprintf("%s/imageproxy?path=%s&provider=%s&size=256",
+				return fmt.Sprintf("%s/imageproxy?path=%s&provider=%s&size=512",
 					baseURL, url.QueryEscape(p), url.QueryEscape(img.Provider))
 			}
 			return p
@@ -251,7 +251,7 @@ func BestImageURL(baseURL string, direct *MediaImage, meta MediaMetadata) string
 			return p
 		}
 		if baseURL != "" && img.Provider != "" {
-			return fmt.Sprintf("%s/imageproxy?path=%s&provider=%s&size=256",
+			return fmt.Sprintf("%s/imageproxy?path=%s&provider=%s&size=512",
 				baseURL, url.QueryEscape(p), url.QueryEscape(img.Provider))
 		}
 		return ""

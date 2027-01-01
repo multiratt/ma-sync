@@ -201,9 +201,11 @@ func (c *Client) ClientTimeUS(serverTS int64) int64 {
 func bufferCapacityForQuality(q string) int {
 	switch q {
 	case "flac":
-		return 786432 // 768 KB (~6-7s FLAC — avoids huge pre-seek server bursts)
-	default: // opus_low, opus_high
-		return 262144 // 256 KB (~16s Opus — avoids 2-minute pre-seek burst)
+		return 524288 // 512 KB (~4.5s FLAC)
+	case "opus_low":
+		return 65536 // 64 KB (~8s @ 64kbps ≈ 400 Opus frames)
+	default: // opus_high
+		return 131072 // 128 KB (~8s @ 128kbps ≈ 400 Opus frames)
 	}
 }
 

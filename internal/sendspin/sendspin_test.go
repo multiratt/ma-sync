@@ -377,3 +377,15 @@ func TestLegacyFallbackUnencrypted(t *testing.T) {
 		t.Fatal("timed out waiting for legacy chunk")
 	}
 }
+
+func TestBufferCapacityForQuality(t *testing.T) {
+	if got := bufferCapacityForQuality("opus_low"); got != 65536 {
+		t.Fatalf("expected opus_low buffer_capacity=65536, got %d", got)
+	}
+	if got := bufferCapacityForQuality("opus_high"); got != 131072 {
+		t.Fatalf("expected opus_high buffer_capacity=131072, got %d", got)
+	}
+	if got := bufferCapacityForQuality("flac"); got != 524288 {
+		t.Fatalf("expected flac buffer_capacity=524288, got %d", got)
+	}
+}

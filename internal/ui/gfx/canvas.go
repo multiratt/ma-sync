@@ -200,6 +200,59 @@ func (c *Canvas) BlitImageFit(src image.Image, x, y, w, h int) {
 	xdraw.BiLinear.Scale(c.Img, image.Rect(dx, dy, dx+dw, dy+dh), src, sb, draw.Over, nil)
 }
 
+// BlitImageCover scales and center-crops src to fill (x, y, w, h) with no black bars.
+func (c *Canvas) BlitImageCover(src image.Image, x, y, w, h int) {
+	if src == nil || w <= 0 || h <= 0 {
+		return
+	}
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 {
+		return
+	}
+	srcAspect := float64(sw) / float64(sh)
+	dstAspect := float64(w) / float64(h)
+	crop := sb
+	if srcAspect > dstAspect {
+		cw := max(1, int(float64(sh)*dstAspect))
+		ox := (sw - cw) / 2
+		crop = image.Rect(sb.Min.X+ox, sb.Min.Y, sb.Min.X+ox+cw, sb.Max.Y)
+	} else if srcAspect < dstAspect {
+		ch := max(1, int(float64(sw)/dstAspect))
+		oy := (sh - ch) / 2
+		crop = image.Rect(sb.Min.X, sb.Min.Y+oy, sb.Max.X, sb.Min.Y+oy+ch)
+	}
+	dst := image.Rect(x, y, x+w, y+h)
+	if dst.Intersect(c.Img.Bounds()).Empty() {
+		return
+	}
+	xdraw.BiLinear.Scale(c.Img, dst, src, crop, draw.Over, nil)
+}
+
+// FillVerticalGradient draws a vertical RGBA gradient blended over the canvas.
+func (c *Canvas) FillVerticalGradient(x, y, w, h int, top, bottom color.RGBA) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	lerp := func(a, b uint8, t float64) uint8 {
+		return uint8(float64(a)*(1-t) + float64(b)*t + 0.5)
+	}
+	denom := float64(max(1, h-1))
+	for row := 0; row < h; row++ {
+		t := float64(row) / denom
+		col := color.RGBA{
+			R: lerp(top.R, bottom.R, t),
+			G: lerp(top.G, bottom.G, t),
+			B: lerp(top.B, bottom.B, t),
+			A: lerp(top.A, bottom.A, t),
+		}
+		if col.A == 0 {
+			continue
+		}
+		c.FillRect(x, y+row, w, 1, col)
+	}
+}
+
 func LoadImage(path string) (image.Image, error) {
 	f, err := os.Open(path)
 	if err != nil {

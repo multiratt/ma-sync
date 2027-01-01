@@ -180,16 +180,16 @@ func TestMA211FloatDurationAndProxyID(t *testing.T) {
 		t.Fatalf("unexpected rounded durations: %d, %d", tracks[0].DurationSeconds(), tracks[1].DurationSeconds())
 	}
 	u1 := BestImageURL("https://ma.example.com", tracks[0].Album.Image, MediaMetadata{})
-	if u1 != "https://ma.example.com/imageproxy/aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666?size=256" {
+	if u1 != "https://ma.example.com/imageproxy/aaaa1111bbbb2222cccc3333dddd4444eeee5555ffff6666?size=512" {
 		t.Fatalf("unexpected proxy_id URL: %q", u1)
 	}
 	u2 := BestImageURL("https://ma.example.com", nil, tracks[1].Metadata)
-	if u2 != "https://ma.example.com/imageproxy/1111222233334444555566667777888899990000aaaabbbb?size=256" {
+	if u2 != "https://ma.example.com/imageproxy/1111222233334444555566667777888899990000aaaabbbb?size=512" {
 		t.Fatalf("unexpected metadata proxy_id URL: %q", u2)
 	}
-	// Legacy fallback without proxy_id must still use allowed size=256
+	// Legacy fallback without proxy_id must still use allowed size=512
 	u3 := BestImageURL("https://ma.example.com", &MediaImage{Path: "a/b.jpg", Provider: "builtin"}, MediaMetadata{})
-	if !strings.Contains(u3, "size=256") || strings.Contains(u3, "size=300") {
+	if !strings.Contains(u3, "size=512") || strings.Contains(u3, "size=300") {
 		t.Fatalf("unexpected legacy URL: %q", u3)
 	}
 }
