@@ -1,0 +1,22 @@
+{
+  "server_url": "https://music.example.com",
+  "token": "",
+  "device_name": "RG35XX SP",
+  "insecure_skip_verify": false,
+  "music_dir": "/storage/music",
+  "stream_quality": "opus_high",
+  "auto_cache_on_play": true,
+  "max_cache_mb": 4096,
+  "auto_sync_on_startup": true,
+  "auto_sync_on_reconnect": true,
+  "volume": 80,
+  "muted": false,
+  "shuffle": false,
+  "repeat_mode": "off",
+  "home_layout": "grid",
+  "button_layout": "auto",
+  "show_header_clock": true,
+  "show_header_battery": true,
+  "auto_screen_off_sec": 0,
+  "pocket_skip_l1r1": true
+}

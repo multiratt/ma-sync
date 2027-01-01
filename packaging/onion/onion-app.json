@@ -1,0 +1,6 @@
+{
+  "label": "MA-Sync",
+  "icon": "",
+  "launch": "launch.sh",
+  "description": "Music Assistant & Sendspin offline-first player"
+}

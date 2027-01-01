@@ -1,0 +1,28 @@
+{
+  "version": 4,
+  "name": "ma-sync.zip",
+  "items": [
+    "MA-Sync.sh",
+    "MA-Sync"
+  ],
+  "items_opt": [],
+  "attr": {
+    "title": "MA-Sync",
+    "porter": [
+      "MA-Sync Contributors"
+    ],
+    "desc": "Offline-first Music Assistant & Sendspin v1 music player with caching and local SD library playback for Linux retro handhelds.",
+    "inst": "Launch from Ports and pair with your Music Assistant server using the phone QR setup page or CLI login.",
+    "genres": [
+      "other"
+    ],
+    "image": {},
+    "rtr": false,
+    "exp": false,
+    "runtime": [],
+    "reqs": [],
+    "arch": [
+      "aarch64"
+    ]
+  }
+}

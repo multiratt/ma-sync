@@ -1,0 +1,9 @@
+dist/
+*.db
+*.db-*
+config.json
+logs/
+cache/
+*.part
+*.tmp
+.DS_Store

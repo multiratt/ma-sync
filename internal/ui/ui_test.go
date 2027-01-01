@@ -1,0 +1,110 @@
+package ui
+
+import (
+	"testing"
+
+	"ma-rocknix/internal/audio"
+	"ma-rocknix/internal/config"
+	"ma-rocknix/internal/ma"
+	"ma-rocknix/internal/offline"
+	"ma-rocknix/internal/store"
+	"ma-rocknix/internal/ui/sdl2"
+)
+
+func TestRenderAllScreensAndThaiText(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	cfg.ServerURL = "https://ma.local"
+	cfg.Token = "tok"
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	_ = st.UpsertTracks([]store.Track{
+		{URI: "library://track/1", ItemID: "1", Provider: "library", Name: "เพลงรักในสายฝน", Artist: "ศิลปินไทย", Album: "อัลบั้มทดสอบ", DurationS: 215, Favorite: true},
+	})
+	_ = st.UpsertPlaylists([]store.Playlist{
+		{URI: "library://playlist/1", ItemID: "1", Provider: "library", Name: "เพลย์ลิสต์โปรด", Owner: "alice", TrackCount: 1},
+	})
+	_ = st.SetCollectionTracks("library://playlist/1", []store.Track{
+		{URI: "library://track/1", ItemID: "1", Provider: "library", Name: "เพลงรักในสายฝน", Artist: "ศิลปินไทย", Album: "อัลบั้มทดสอบ", DurationS: 215, Favorite: true},
+	})
+
+	cli := ma.NewClient(cfg.ServerURL, cfg.Token, false)
+	off := offline.NewManager(cfg, st, cli)
+	eng := audio.NewEngine(cfg, st, cli, off.IsOnline)
+	defer eng.Close()
+
+	app, err := NewApp(cfg, st, cli, off, eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.stopPhoneServer()
+
+	// Exercise rendering every screen at 640x480 without panics.
+	screens := []ScreenID{ScreenHome, ScreenLibrary, ScreenTracks, ScreenNowPlaying, ScreenSearch, ScreenPlayers, ScreenOffline, ScreenSettings, ScreenSetup}
+	app.openLibrary(libPlaylists)
+	app.openTracksView("เพลย์ลิสต์โปรด", trackSourceCollection, "library://playlist/1")
+	for _, scr := range screens {
+		app.screen = scr
+		app.render()
+	}
+
+	// Verify all 4 Offline Manager tabs render cleanly
+	app.openOfflineScreen()
+	for tab := 0; tab < 4; tab++ {
+		app.offScr.tab = tab
+		app.render()
+	}
+
+	// Verify Pocket Lock overlay
+	app.enterPocketLock()
+	app.render()
+	app.exitPocketLock()
+	if app.pocketLocked {
+		t.Fatal("expected pocket lock cleared")
+	}
+
+	// Verify navigation + OSK
+	app.screen = ScreenSearch
+	app.handleAction(ActionX)
+	if app.osk == nil {
+		t.Fatal("expected OSK opened")
+	}
+	app.osk.Handle(ActionBack)
+	if app.osk != nil {
+		t.Fatal("expected OSK closed")
+	}
+}
+
+func TestResolveFaceSwapRG353VDualSense(t *testing.T) {
+	// Test exact SDL gamecontrollerdb mapping from Anbernic RG353V on ROCKNIX InputPlumber
+	swapAB, swapXY := ResolveFaceSwap(
+		"auto",
+		"Anbernic RG353V",
+		[]string{"InputPlumber GameController"},
+		[]string{"0300fd574c050000e60c000011810000,InputPlumber GameController,platform:Linux,x:b3,a:b0,b:b1,y:b2,back:b8,guide:b10,start:b9,"},
+	)
+	if !swapAB || !swapXY {
+		t.Fatalf("expected swapAB=true swapXY=true for RG353V + InputPlumber, got swapAB=%v swapXY=%v", swapAB, swapXY)
+	}
+	m := InputMapper{SwapAB: swapAB, SwapXY: swapXY}
+	// DualSense sends CONTROLLER_BUTTON_Y for physical North button (printed X on RG353V)
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_Y}, 10, true); got != ActionX {
+		t.Fatalf("expected physical North (SDL Y) -> ActionX, got %v", got)
+	}
+	// DualSense sends CONTROLLER_BUTTON_X for physical West button (printed Y on RG353V)
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_X}, 20, true); got != ActionY {
+		t.Fatalf("expected physical West (SDL X) -> ActionY, got %v", got)
+	}
+	// DualSense sends CONTROLLER_BUTTON_B for physical East button (printed A on RG353V)
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_B}, 30, true); got != ActionConfirm {
+		t.Fatalf("expected physical East (SDL B) -> ActionConfirm, got %v", got)
+	}
+	// DualSense sends CONTROLLER_BUTTON_A for physical South button (printed B on RG353V)
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_A}, 40, true); got != ActionBack {
+		t.Fatalf("expected physical South (SDL A) -> ActionBack, got %v", got)
+	}
+}

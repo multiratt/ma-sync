@@ -1,0 +1,12 @@
+{
+  "name": "MA-Sync",
+  "type": "TOOL",
+  "description": "Offline-first Music Assistant & Sendspin music player for Linux handhelds.",
+  "author": "MA-Sync Contributors",
+  "version": "v0.6.0",
+  "repo_url": "https://github.com/multiratt/ma-sync",
+  "release_filename": "MA-Sync-NextUI-aarch64.pak.zip",
+  "platform_dir": "Tools",
+  "categories": ["Music", "Utilities"],
+  "requires_network": false
+}
