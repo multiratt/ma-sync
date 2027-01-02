@@ -113,3 +113,36 @@ func TestVolumeParsingAndSystemCfg(t *testing.T) {
 		t.Fatalf("readSystemCfgVolume got v=%d ok=%v", cv, cok)
 	}
 }
+
+func TestEnsureMakoDNDConfigIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "mako", "config")
+	mod, err := ensureMakoDNDConfig(cfgPath)
+	if err != nil || !mod {
+		t.Fatalf("expected initial create mod=true err=nil, got mod=%v err=%v", mod, err)
+	}
+	b, _ := os.ReadFile(cfgPath)
+	if !strings.Contains(string(b), "[mode=do-not-disturb]") || !strings.Contains(string(b), "invisible=1") {
+		t.Fatalf("unexpected mako config content: %q", string(b))
+	}
+	mod2, err2 := ensureMakoDNDConfig(cfgPath)
+	if err2 != nil || mod2 {
+		t.Fatalf("expected second run mod=false err=nil, got mod=%v err=%v", mod2, err2)
+	}
+
+	// Existing config without DND block gets appended cleanly once.
+	cfg2 := filepath.Join(dir, "existing")
+	_ = os.WriteFile(cfg2, []byte("layer=overlay\nanchor=top-center"), 0o644)
+	mod3, err3 := ensureMakoDNDConfig(cfg2)
+	if err3 != nil || !mod3 {
+		t.Fatalf("expected append mod=true err=nil, got mod=%v err=%v", mod3, err3)
+	}
+	b2, _ := os.ReadFile(cfg2)
+	if strings.Count(string(b2), "[mode=do-not-disturb]") != 1 {
+		t.Fatalf("expected exactly one DND block, got: %q", string(b2))
+	}
+	mod4, err4 := ensureMakoDNDConfig(cfg2)
+	if err4 != nil || mod4 {
+		t.Fatalf("expected idempotent mod=false, got mod=%v err=%v", mod4, err4)
+	}
+}

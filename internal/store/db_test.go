@@ -100,3 +100,31 @@ func TestStoreEvictPreservesPinnedAndSDLocal(t *testing.T) {
 		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }
+
+func TestStoreRadiosAndPodcasts(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "radio_pod.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.UpsertRadios([]Radio{
+		{URI: "library://radio/1", ItemID: "1", Provider: "library", Name: "Lofi Beats FM", Favorite: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	radios, err := st.ListRadios("", 50, 0)
+	if err != nil || len(radios) != 1 || st.CountRadios() != 1 {
+		t.Fatalf("unexpected radios: len=%d count=%d err=%v", len(radios), st.CountRadios(), err)
+	}
+
+	if err := st.UpsertPodcasts([]Podcast{
+		{URI: "library://podcast/1", ItemID: "1", Provider: "library", Name: "Tech Talk", Publisher: "Studio", TotalEpisodes: 12},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pods, err := st.ListPodcasts("Tech", 50, 0)
+	if err != nil || len(pods) != 1 || st.CountPodcasts() != 1 || pods[0].TotalEpisodes != 12 {
+		t.Fatalf("unexpected podcasts: %+v count=%d err=%v", pods, st.CountPodcasts(), err)
+	}
+}

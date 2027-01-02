@@ -174,6 +174,49 @@ func (m *Manager) PlaylistFromMA(p ma.PlaylistItem) store.Playlist {
 	}
 }
 
+func (m *Manager) RadioFromMA(r ma.RadioItem) store.Radio {
+	return store.Radio{
+		URI:      r.URI,
+		ItemID:   r.ItemID,
+		Provider: r.Provider,
+		Name:     ma.FixThaiMojibake(r.Name),
+		ImageURL: ma.BestImageURL(m.cfg.ServerURL, r.Image, r.Metadata),
+		Favorite: r.Favorite,
+	}
+}
+
+func (m *Manager) PodcastFromMA(p ma.PodcastItem) store.Podcast {
+	return store.Podcast{
+		URI:           p.URI,
+		ItemID:        p.ItemID,
+		Provider:      p.Provider,
+		Name:          ma.FixThaiMojibake(p.Name),
+		Publisher:     ma.FixThaiMojibake(p.Publisher),
+		TotalEpisodes: p.TotalEpisodes,
+		ImageURL:      ma.BestImageURL(m.cfg.ServerURL, p.Image, p.Metadata),
+		Favorite:      p.Favorite,
+	}
+}
+
+func (m *Manager) PodcastEpisodeTrackFromMA(ep ma.PodcastEpisodeItem, podcastName, podcastURI, podcastImg string) store.Track {
+	imgURL := ma.BestImageURL(m.cfg.ServerURL, ep.Image, ep.Metadata)
+	if imgURL == "" {
+		imgURL = podcastImg
+	}
+	return store.Track{
+		URI:       ep.URI,
+		ItemID:    ep.ItemID,
+		Provider:  ep.Provider,
+		Name:      ma.FixThaiMojibake(ep.Name),
+		Artist:    podcastName,
+		Album:     podcastName,
+		AlbumURI:  podcastURI,
+		DurationS: ep.DurationSeconds(),
+		ImageURL:  imgURL,
+		Favorite:  ep.Favorite,
+	}
+}
+
 // SyncCatalog refreshes playlists (+ tracks), albums, artists, and all library tracks from MA (paginated).
 func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) error {
 	if ctx == nil {
@@ -280,6 +323,32 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 	}
 	_ = m.store.UpsertArtists(storeArts)
 	logging.Info("SYNC", "artists fetched=%d", len(allArts))
+
+	say("Syncing radio stations...")
+	if radios, rerr := m.maClient.ListRadios(ctx, 200, 0); rerr != nil {
+		warnCnt++
+		logging.Warn("SYNC", "ListRadios failed: %v", rerr)
+	} else {
+		list := make([]store.Radio, 0, len(radios))
+		for _, r := range radios {
+			list = append(list, m.RadioFromMA(r))
+		}
+		_ = m.store.UpsertRadios(list)
+		logging.Info("SYNC", "radios fetched=%d", len(radios))
+	}
+
+	say("Syncing podcasts...")
+	if pods, perr := m.maClient.ListPodcasts(ctx, 200, 0); perr != nil {
+		warnCnt++
+		logging.Warn("SYNC", "ListPodcasts failed: %v", perr)
+	} else {
+		list := make([]store.Podcast, 0, len(pods))
+		for _, p := range pods {
+			list = append(list, m.PodcastFromMA(p))
+		}
+		_ = m.store.UpsertPodcasts(list)
+		logging.Info("SYNC", "podcasts fetched=%d", len(pods))
+	}
 
 	say("Syncing favorite tracks...")
 	favTrue := true

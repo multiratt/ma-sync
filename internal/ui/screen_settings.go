@@ -398,6 +398,9 @@ func (a *App) activateSetting(id string) {
 		} else {
 			a.cfg.HomeLayout = "list"
 		}
+		if a.home != nil {
+			a.home.scroll = 0
+		}
 	case "button_layout":
 		switch a.cfg.ButtonLayout {
 		case "auto":

@@ -458,6 +458,42 @@ func (c *Client) ListTracks(ctx context.Context, limit, offset int, search strin
 	return out, nil
 }
 
+func (c *Client) ListRadios(ctx context.Context, limit, offset int) ([]RadioItem, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	args := map[string]any{"limit": limit, "offset": offset}
+	var out []RadioItem
+	if err := c.Call(ctx, "music/radios/library_items", args, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) ListPodcasts(ctx context.Context, limit, offset int) ([]PodcastItem, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	args := map[string]any{"limit": limit, "offset": offset}
+	var out []PodcastItem
+	if err := c.Call(ctx, "music/podcasts/library_items", args, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *Client) GetPodcastEpisodes(ctx context.Context, itemID, provider string) ([]PodcastEpisodeItem, error) {
+	var out []PodcastEpisodeItem
+	args := map[string]any{
+		"item_id":                        itemID,
+		"provider_instance_id_or_domain": provider,
+	}
+	if err := c.Call(ctx, "music/podcasts/podcast_episodes", args, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *Client) RecentlyPlayed(ctx context.Context, limit int) ([]TrackItem, error) {
 	if limit <= 0 {
 		limit = 25

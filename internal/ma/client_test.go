@@ -267,3 +267,37 @@ func TestThaiMojibakeAndURISanitizer(t *testing.T) {
 		t.Fatalf("CleanTrackDisplay mojibake got %q, want ฝัน", name2)
 	}
 }
+
+func TestRadiosAndPodcastsAPI(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Command string `json:"command"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Command {
+		case "music/radios/library_items":
+			_ = json.NewEncoder(w).Encode([]RadioItem{{ItemID: "r1", Provider: "library", Name: "Chill Radio", URI: "library://radio/r1"}})
+		case "music/podcasts/library_items":
+			_ = json.NewEncoder(w).Encode([]PodcastItem{{ItemID: "p1", Provider: "library", Name: "Go Show", URI: "library://podcast/p1", TotalEpisodes: 3}})
+		case "music/podcasts/podcast_episodes":
+			_ = json.NewEncoder(w).Encode([]PodcastEpisodeItem{{ItemID: "e1", Provider: "library", Name: "Ep 1", URI: "library://podcast_episode/e1", Duration: 1800.4}})
+		default:
+			http.Error(w, "unknown command", http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "tok", false)
+	radios, err := cli.ListRadios(context.Background(), 50, 0)
+	if err != nil || len(radios) != 1 || radios[0].Name != "Chill Radio" {
+		t.Fatalf("ListRadios failed: %+v err=%v", radios, err)
+	}
+	pods, err := cli.ListPodcasts(context.Background(), 50, 0)
+	if err != nil || len(pods) != 1 || pods[0].TotalEpisodes != 3 {
+		t.Fatalf("ListPodcasts failed: %+v err=%v", pods, err)
+	}
+	eps, err := cli.GetPodcastEpisodes(context.Background(), "p1", "library")
+	if err != nil || len(eps) != 1 || eps[0].DurationSeconds() != 1800 {
+		t.Fatalf("GetPodcastEpisodes failed: %+v err=%v", eps, err)
+	}
+}

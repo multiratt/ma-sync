@@ -219,6 +219,54 @@ type Event struct {
 	RawData  json.RawMessage `json:"-"`
 }
 
+// RadioItem mirrors a Music Assistant Radio station.
+type RadioItem struct {
+	ItemID           string            `json:"item_id"`
+	Provider         string            `json:"provider"`
+	Name             string            `json:"name"`
+	URI              string            `json:"uri"`
+	Favorite         bool              `json:"favorite"`
+	Metadata         MediaMetadata     `json:"metadata"`
+	Image            *MediaImage       `json:"image"`
+	ProviderMappings []ProviderMapping `json:"provider_mappings"`
+}
+
+// PodcastItem mirrors a Music Assistant Podcast show.
+type PodcastItem struct {
+	ItemID           string            `json:"item_id"`
+	Provider         string            `json:"provider"`
+	Name             string            `json:"name"`
+	URI              string            `json:"uri"`
+	Publisher        string            `json:"publisher"`
+	TotalEpisodes    int               `json:"total_episodes"`
+	Favorite         bool              `json:"favorite"`
+	Metadata         MediaMetadata     `json:"metadata"`
+	Image            *MediaImage       `json:"image"`
+	ProviderMappings []ProviderMapping `json:"provider_mappings"`
+}
+
+// PodcastEpisodeItem mirrors a Music Assistant Podcast episode.
+type PodcastEpisodeItem struct {
+	ItemID           string            `json:"item_id"`
+	Provider         string            `json:"provider"`
+	Name             string            `json:"name"`
+	URI              string            `json:"uri"`
+	Duration         float64           `json:"duration"`
+	Position         int               `json:"position"`
+	FullyPlayed      bool              `json:"fully_played"`
+	Favorite         bool              `json:"favorite"`
+	Metadata         MediaMetadata     `json:"metadata"`
+	Image            *MediaImage       `json:"image"`
+	ProviderMappings []ProviderMapping `json:"provider_mappings"`
+}
+
+func (e PodcastEpisodeItem) DurationSeconds() int {
+	if e.Duration <= 0 || math.IsNaN(e.Duration) || math.IsInf(e.Duration, 0) {
+		return 0
+	}
+	return int(math.Round(e.Duration))
+}
+
 // BestImageURL resolves the best cover URL usable via the Music Assistant webserver.
 // MA 2.11+ requires /imageproxy/<proxy_id>?size=512 (only 0, 80, 160, 256, 512, 1024 are allowed).
 func BestImageURL(baseURL string, direct *MediaImage, meta MediaMetadata) string {

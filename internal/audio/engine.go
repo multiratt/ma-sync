@@ -143,11 +143,13 @@ type Engine struct {
 	volCmdCh        chan volReq
 
 	// Authoritative Sendspin metadata timeline anchor (roles/metadata/v1)
-	metaPosMS      int64
-	metaServerTSUS int64
-	metaLocalAt    time.Time
-	metaSpeed      int
-	metaValid      bool
+	metaPosMS            int64
+	metaServerTSUS       int64
+	metaLocalAt          time.Time
+	metaSpeed            int
+	metaValid            bool
+	lastWrittenChunkTSUS int64
+	hasWrittenChunkTS    bool
 
 	// Authoritative MA WebSocket queue/player timeline anchor
 	wsElapsedS  float64
@@ -349,11 +351,44 @@ func (e *Engine) computeLivePosLocked() int {
 		return e.posS
 	}
 	if e.source == "cloud" {
+		queued := int64(0)
 		queuedMS := int64(0)
 		if e.sink != nil {
-			queuedMS = int64(e.sink.QueuedBytes()) * 1000 / int64(pcmBytesPerSec)
+			queued = int64(e.sink.QueuedBytes())
+			queuedMS = queued * 1000 / int64(pcmBytesPerSec)
 		}
-		// Priority 1: Authoritative Sendspin metadata progress extrapolated via TimeFilter.
+		// Live Radio stream (duration == 0): report elapsed playback without clamping to 0.
+		if e.durS == 0 {
+			played := e.playedBytes - queued
+			if played < 0 {
+				played = 0
+			}
+			p := e.seekBasePosS + int(played/pcmBytesPerSec)
+			if e.state == StatePlaying && p < e.lastShownPosS {
+				p = e.lastShownPosS
+			}
+			e.lastShownPosS = p
+			return p
+		}
+		// Priority 1: Sample-accurate Chunk-Timestamp Lock (both timestamps in server clock domain!).
+		if e.metaValid && e.metaServerTSUS > 0 && e.hasWrittenChunkTS && e.lastWrittenChunkTSUS > 0 {
+			speed := e.metaSpeed
+			if speed <= 0 {
+				speed = 1000
+			}
+			deltaUS := e.lastWrittenChunkTSUS - e.metaServerTSUS
+			calcMS := e.metaPosMS + (deltaUS*int64(speed))/1_000_000 - queuedMS
+			if calcMS < 0 {
+				calcMS = 0
+			}
+			p := clampDur(int(calcMS / 1000))
+			if e.state == StatePlaying && p < e.lastShownPosS && (e.lastShownPosS-p) <= 2 {
+				p = e.lastShownPosS
+			}
+			e.lastShownPosS = p
+			return p
+		}
+		// Priority 2: Authoritative Sendspin metadata progress extrapolated via TimeFilter.
 		if e.metaValid {
 			var calcMS int64
 			speed := e.metaSpeed
@@ -384,7 +419,7 @@ func (e *Engine) computeLivePosLocked() int {
 			e.lastShownPosS = p
 			return p
 		}
-		// Priority 2: MA WebSocket queue_time_updated / queue_updated.
+		// Priority 3: MA WebSocket queue_time_updated / queue_updated.
 		if e.wsValid {
 			pF := e.wsElapsedS
 			if e.state == StatePlaying && e.wsState == "playing" {
@@ -451,7 +486,7 @@ func (e *Engine) HandleMAEvent(ev ma.Event) {
 		if ok && elapsed >= 0 {
 			e.wsElapsedS = elapsed
 			e.wsUpdatedAt = time.Now()
-			if e.wsState == "" && e.state == StatePlaying {
+			if e.wsState == "" && (e.state == StatePlaying || e.state == StateBuffering) {
 				e.wsState = "playing"
 			}
 			e.wsValid = true
@@ -653,6 +688,8 @@ func (e *Engine) handleStreamStart(fmtInfo sendspin.AudioFormat) {
 	e.codec = fmtInfo.Codec
 	e.streamGen++
 	e.hasClearFrom = false
+	e.hasWrittenChunkTS = false
+	e.lastWrittenChunkTSUS = 0
 	e.playedBytes = 0
 	e.awaitingStream = false
 	e.userStopped = false
@@ -667,7 +704,7 @@ func (e *Engine) handleStreamStart(fmtInfo sendspin.AudioFormat) {
 	if e.state != StatePaused && e.source == "cloud" {
 		e.state = StateBuffering
 	}
-	if e.source == "cloud" && e.cfg.AutoCacheOnPlay && hasTr && !seeking {
+	if e.source == "cloud" && e.cfg.AutoCacheOnPlay && hasTr && !seeking && tr.DurationS > 0 {
 		if !tr.IsLocal && (fmtInfo.Codec == "opus" || fmtInfo.Codec == "flac") {
 			if tee, terr := NewCacheTeeWithDuration(e.cfg.TracksCacheDir(), tr.URI, fmtInfo.Codec, fmtInfo.SampleRate, fmtInfo.Channels, fmtInfo.CodecHeader, tr.DurationS); terr == nil {
 				e.cacheTee = tee
@@ -695,7 +732,7 @@ func (e *Engine) initStreamDecoderLocked(fmtInfo sendspin.AudioFormat, startCach
 	e.codec = fmtInfo.Codec
 	if startCache && e.source == "cloud" && e.cfg != nil && e.cfg.AutoCacheOnPlay && !e.seeking && e.cacheTee == nil && e.queueIndex >= 0 && e.queueIndex < len(e.queue) {
 		tr := e.queue[e.queueIndex]
-		if !tr.IsLocal && (fmtInfo.Codec == "opus" || fmtInfo.Codec == "flac") {
+		if !tr.IsLocal && tr.DurationS > 0 && (fmtInfo.Codec == "opus" || fmtInfo.Codec == "flac") {
 			if tee, terr := NewCacheTeeWithDuration(e.cfg.TracksCacheDir(), tr.URI, fmtInfo.Codec, fmtInfo.SampleRate, fmtInfo.Channels, fmtInfo.CodecHeader, tr.DurationS); terr == nil {
 				e.cacheTee = tee
 			}
@@ -718,6 +755,8 @@ func (e *Engine) handleStreamClear(fromTS int64, hasFrom bool) {
 			}
 			e.streamGen++
 			e.hasClearFrom = false
+			e.hasWrittenChunkTS = false
+			e.lastWrittenChunkTSUS = 0
 			e.awaitingStream = false
 			e.playedBytes = 0
 			e.buffering = true
@@ -767,6 +806,8 @@ func (e *Engine) handleStreamClear(fromTS int64, hasFrom bool) {
 	src := e.source
 	e.streamGen++
 	e.hasClearFrom = false
+	e.hasWrittenChunkTS = false
+	e.lastWrittenChunkTSUS = 0
 	e.playedBytes = 0
 	e.seeking = false
 	e.buffering = true
@@ -949,7 +990,7 @@ func (e *Engine) processAudioChunk(qc queuedChunk) {
 			logging.Info("AUDIO", "lazy-initialized decoder codec=%s rate=%d ch=%d", ch.Format.Codec, ch.Format.SampleRate, ch.Format.Channels)
 			if e.cacheTee == nil && e.cfg != nil && e.cfg.AutoCacheOnPlay && !e.seeking && e.queueIndex >= 0 && e.queueIndex < len(e.queue) {
 				tr := e.queue[e.queueIndex]
-				if !tr.IsLocal && (ch.Format.Codec == "opus" || ch.Format.Codec == "flac") {
+				if !tr.IsLocal && tr.DurationS > 0 && (ch.Format.Codec == "opus" || ch.Format.Codec == "flac") {
 					if ct, cerr := NewCacheTeeWithDuration(e.cfg.TracksCacheDir(), tr.URI, ch.Format.Codec, ch.Format.SampleRate, ch.Format.Channels, ch.Format.CodecHeader, tr.DurationS); cerr == nil {
 						e.cacheTee = ct
 						tee = ct
@@ -1021,6 +1062,10 @@ func (e *Engine) processAudioChunk(qc queuedChunk) {
 	e.mu.Lock()
 	e.curGain = endGain
 	e.playedBytes += int64(len(pcm))
+	if ch.TimestampUS > 0 {
+		e.lastWrittenChunkTSUS = ch.TimestampUS
+		e.hasWrittenChunkTS = true
+	}
 	e.lastChunkAt = time.Now()
 	e.posS = e.computeLivePosLocked()
 
@@ -1066,13 +1111,6 @@ func (e *Engine) handleSendspinMeta(m sendspin.Metadata) {
 		e.metaSpeed = m.PlaybackSpeed
 		e.metaValid = true
 		e.confirmPendingSeekLocked(int(m.TrackPosMS / 1000))
-		if !e.pendingSeekActive {
-			posS := int(m.TrackPosMS / 1000)
-			e.seekBasePosS = posS
-			e.playedBytes = 0
-			e.posS = posS
-			e.lastShownPosS = posS
-		}
 	}
 	e.mu.Unlock()
 	e.notify()
@@ -1153,6 +1191,8 @@ func (e *Engine) haltCurrentPlaybackLocked(abortTee bool) (prevSource string, ne
 	e.streamDec = nil
 	e.streamGen++
 	e.hasClearFrom = false
+	e.hasWrittenChunkTS = false
+	e.lastWrittenChunkTSUS = 0
 	e.metaValid = false
 	e.wsValid = false
 	e.pendingSeekActive = false
@@ -1864,6 +1904,11 @@ func (e *Engine) Previous() {
 func (e *Engine) SeekDelta(deltaSec int) {
 	e.mu.Lock()
 	src := e.source
+	if e.durS == 0 && src == "cloud" {
+		// Live Radio streams cannot seek.
+		e.mu.Unlock()
+		return
+	}
 	basePos := e.computeLivePosLocked()
 	if e.seeking {
 		basePos = e.posS
@@ -1888,6 +1933,8 @@ func (e *Engine) SeekDelta(deltaSec int) {
 	e.pendingSeekUntil = time.Now().Add(4500 * time.Millisecond)
 	e.metaValid = false
 	e.wsValid = false
+	e.hasWrittenChunkTS = false
+	e.lastWrittenChunkTSUS = 0
 	e.seekSeq++
 	mySeq := e.seekSeq
 	sink := e.sink

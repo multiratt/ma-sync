@@ -541,3 +541,47 @@ func TestNoChunkDropOnOpusLowBurstAndSDLQueuePosCompensation(t *testing.T) {
 		t.Fatalf("expected pos=19s (20s meta - 1s SDL queued), got %ds", gotPos)
 	}
 }
+
+func TestChunkTimestampLockAndLiveRadioNoSeek(t *testing.T) {
+	// 1. Sample-accurate chunk timestamp lock cancels clock offset and subtracts SDL queue latency.
+	e := &Engine{
+		source:               "cloud",
+		state:                StatePlaying,
+		durS:                 240,
+		metaValid:            true,
+		metaPosMS:            30_000,
+		metaServerTSUS:       900_000_000_000, // arbitrary server monotonic epoch
+		metaSpeed:            1000,
+		hasWrittenChunkTS:    true,
+		lastWrittenChunkTSUS: 900_012_500_000, // +12.5s of audio written in server clock domain
+		sink:                 &fakeSink{queued: uint32(pcmBytesPerSec / 2)}, // 0.5s still queued in SDL
+		localSeekTo:          -1,
+		stopCh:               make(chan struct{}),
+		chunkCh:              make(chan queuedChunk, 8),
+		volCmdCh:             make(chan volReq, 4),
+	}
+	// Expected: 30.0s + 12.5s - 0.5s = 42.0s
+	if got := e.computeLivePosLocked(); got != 42 {
+		t.Fatalf("expected chunk-timestamp locked pos=42s, got %ds", got)
+	}
+
+	// 2. Live Radio (durS == 0): SeekDelta is a no-op and does not set pendingSeekActive or error.
+	live := &Engine{
+		source:      "cloud",
+		state:       StatePlaying,
+		durS:        0,
+		playedBytes: int64(15 * pcmBytesPerSec),
+		sink:        &fakeSink{queued: uint32(pcmBytesPerSec)},
+		localSeekTo: -1,
+		stopCh:      make(chan struct{}),
+		chunkCh:     make(chan queuedChunk, 8),
+		volCmdCh:    make(chan volReq, 4),
+	}
+	if got := live.computeLivePosLocked(); got != 14 {
+		t.Fatalf("expected live radio elapsed=14s, got %ds", got)
+	}
+	live.SeekDelta(10)
+	if live.pendingSeekActive || live.seeking {
+		t.Fatal("expected SeekDelta to be ignored for live radio (durS==0)")
+	}
+}

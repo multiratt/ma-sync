@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -261,6 +262,46 @@ func clampVol(v int) int {
 	return v
 }
 
+// ensureMakoDNDConfig ensures mako's config hides notifications in do-not-disturb mode.
+// Returns modified=true only when it actually created or updated the file.
+func ensureMakoDNDConfig(configPath string) (bool, error) {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return false, err
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(configPath), 0o755); mkErr != nil {
+			return false, mkErr
+		}
+		content := "[mode=do-not-disturb]\ninvisible=1\n"
+		return true, os.WriteFile(configPath, []byte(content), 0o644)
+	}
+	if strings.Contains(strings.ToLower(string(data)), "[mode=do-not-disturb]") {
+		return false, nil
+	}
+	var sb strings.Builder
+	sb.Write(data)
+	if len(data) > 0 && !strings.HasSuffix(string(data), "\n") {
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("\n[mode=do-not-disturb]\ninvisible=1\n")
+	return true, os.WriteFile(configPath, []byte(sb.String()), 0o644)
+}
+
+func makoConfigPath() string {
+	const rocknixMakoCfg = "/storage/.config/mako/config"
+	if fi, err := os.Stat(rocknixMakoCfg); err == nil && !fi.IsDir() {
+		return rocknixMakoCfg
+	}
+	if fi, err := os.Stat("/storage/.config"); err == nil && fi.IsDir() {
+		return rocknixMakoCfg
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		return filepath.Join(home, ".config", "mako", "config")
+	}
+	return rocknixMakoCfg
+}
+
 // SuppressOSNotifications hides or restores ROCKNIX mako OS notification popups
 // (such as input_sense's mako-notify "Volume: XX%") while MA-Sync is active.
 func SuppressOSNotifications(suppress bool) bool {
@@ -273,6 +314,9 @@ func SuppressOSNotifications(suppress bool) bool {
 		makoPath = p
 	}
 	if suppress {
+		if mod, err := ensureMakoDNDConfig(makoConfigPath()); err == nil && mod {
+			_, _ = runVolCmd(makoPath, "reload")
+		}
 		_, _ = runVolCmd(makoPath, "dismiss", "--all")
 		_, err := runVolCmd(makoPath, "mode", "-a", "do-not-disturb")
 		return err == nil

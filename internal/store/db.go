@@ -79,6 +79,30 @@ type Playlist struct {
 	UpdatedAt  string `json:"updated_at"`
 }
 
+type Radio struct {
+	URI        string `json:"uri"`
+	ItemID     string `json:"item_id"`
+	Provider   string `json:"provider"`
+	Name       string `json:"name"`
+	ImageURL   string `json:"image_url"`
+	LocalCover string `json:"local_cover"`
+	Favorite   bool   `json:"favorite"`
+	UpdatedAt  string `json:"updated_at"`
+}
+
+type Podcast struct {
+	URI           string `json:"uri"`
+	ItemID        string `json:"item_id"`
+	Provider      string `json:"provider"`
+	Name          string `json:"name"`
+	Publisher     string `json:"publisher"`
+	TotalEpisodes int    `json:"total_episodes"`
+	ImageURL      string `json:"image_url"`
+	LocalCover    string `json:"local_cover"`
+	Favorite      bool   `json:"favorite"`
+	UpdatedAt     string `json:"updated_at"`
+}
+
 type LocalTrack struct {
 	URI          string
 	FilePath     string
@@ -259,6 +283,32 @@ CREATE TABLE IF NOT EXISTS playlists (
 	updated_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_playlists_name ON playlists(name);
+
+CREATE TABLE IF NOT EXISTS radios (
+	uri TEXT PRIMARY KEY,
+	item_id TEXT NOT NULL DEFAULT '',
+	provider TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	image_url TEXT NOT NULL DEFAULT '',
+	local_cover TEXT NOT NULL DEFAULT '',
+	favorite INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_radios_name ON radios(name);
+
+CREATE TABLE IF NOT EXISTS podcasts (
+	uri TEXT PRIMARY KEY,
+	item_id TEXT NOT NULL DEFAULT '',
+	provider TEXT NOT NULL DEFAULT '',
+	name TEXT NOT NULL,
+	publisher TEXT NOT NULL DEFAULT '',
+	total_episodes INTEGER NOT NULL DEFAULT 0,
+	image_url TEXT NOT NULL DEFAULT '',
+	local_cover TEXT NOT NULL DEFAULT '',
+	favorite INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_podcasts_name ON podcasts(name);
 
 CREATE TABLE IF NOT EXISTS collection_tracks (
 	collection_uri TEXT NOT NULL,
@@ -1261,4 +1311,163 @@ func (s *Store) GetCacheStats() (CacheStats, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pin_queue WHERE status IN ('queued', 'caching')`).Scan(&st.PinQueuedCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM pending_ops`).Scan(&st.PendingOpsCount)
 	return st, nil
+}
+
+// --- Radios & Podcasts ---
+
+func (s *Store) UpsertRadios(items []Radio) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`
+INSERT INTO radios (uri, item_id, provider, name, image_url, local_cover, favorite, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(uri) DO UPDATE SET
+	item_id=excluded.item_id,
+	provider=excluded.provider,
+	name=excluded.name,
+	image_url=CASE WHEN excluded.image_url != '' THEN excluded.image_url ELSE radios.image_url END,
+	local_cover=CASE WHEN excluded.local_cover != '' THEN excluded.local_cover ELSE radios.local_cover END,
+	favorite=excluded.favorite,
+	updated_at=excluded.updated_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	ts := nowISO()
+	for _, r := range items {
+		if r.URI == "" {
+			continue
+		}
+		if _, err := stmt.Exec(r.URI, r.ItemID, r.Provider, r.Name, r.ImageURL, r.LocalCover, boolInt(r.Favorite), ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListRadios(search string, limit, offset int) ([]Radio, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	q := `SELECT uri, item_id, provider, name, image_url, local_cover, favorite, updated_at FROM radios`
+	var args []any
+	if strings.TrimSpace(search) != "" {
+		q += ` WHERE name LIKE ?`
+		args = append(args, "%"+strings.TrimSpace(search)+"%")
+	}
+	q += ` ORDER BY favorite DESC, name COLLATE NOCASE ASC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Radio
+	for rows.Next() {
+		var r Radio
+		var fav int
+		if err := rows.Scan(&r.URI, &r.ItemID, &r.Provider, &r.Name, &r.ImageURL, &r.LocalCover, &fav, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		r.Favorite = fav != 0
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetRadioLocalCover(uri, localPath string) error {
+	_, err := s.db.Exec(`UPDATE radios SET local_cover = ? WHERE uri = ?`, localPath, uri)
+	return err
+}
+
+func (s *Store) CountRadios() int {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM radios`).Scan(&n)
+	return n
+}
+
+func (s *Store) UpsertPodcasts(items []Podcast) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`
+INSERT INTO podcasts (uri, item_id, provider, name, publisher, total_episodes, image_url, local_cover, favorite, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(uri) DO UPDATE SET
+	item_id=excluded.item_id,
+	provider=excluded.provider,
+	name=excluded.name,
+	publisher=excluded.publisher,
+	total_episodes=excluded.total_episodes,
+	image_url=CASE WHEN excluded.image_url != '' THEN excluded.image_url ELSE podcasts.image_url END,
+	local_cover=CASE WHEN excluded.local_cover != '' THEN excluded.local_cover ELSE podcasts.local_cover END,
+	favorite=excluded.favorite,
+	updated_at=excluded.updated_at`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	ts := nowISO()
+	for _, p := range items {
+		if p.URI == "" {
+			continue
+		}
+		if _, err := stmt.Exec(p.URI, p.ItemID, p.Provider, p.Name, p.Publisher, p.TotalEpisodes, p.ImageURL, p.LocalCover, boolInt(p.Favorite), ts); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ListPodcasts(search string, limit, offset int) ([]Podcast, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	q := `SELECT uri, item_id, provider, name, publisher, total_episodes, image_url, local_cover, favorite, updated_at FROM podcasts`
+	var args []any
+	if strings.TrimSpace(search) != "" {
+		q += ` WHERE name LIKE ? OR publisher LIKE ?`
+		pat := "%" + strings.TrimSpace(search) + "%"
+		args = append(args, pat, pat)
+	}
+	q += ` ORDER BY favorite DESC, name COLLATE NOCASE ASC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Podcast
+	for rows.Next() {
+		var p Podcast
+		var fav int
+		if err := rows.Scan(&p.URI, &p.ItemID, &p.Provider, &p.Name, &p.Publisher, &p.TotalEpisodes, &p.ImageURL, &p.LocalCover, &fav, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.Favorite = fav != 0
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetPodcastLocalCover(uri, localPath string) error {
+	_, err := s.db.Exec(`UPDATE podcasts SET local_cover = ? WHERE uri = ?`, localPath, uri)
+	return err
+}
+
+func (s *Store) CountPodcasts() int {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM podcasts`).Scan(&n)
+	return n
 }

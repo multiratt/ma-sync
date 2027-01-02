@@ -17,7 +17,7 @@ NEXTUI_PAK_DIR := $(NEXTUI_STAGE)/MA-Sync.pak
 ONION_STAGE := $(DIST_DIR)/onion-stage
 ONION_APP_DIR := $(ONION_STAGE)/MA-Sync
 
-APP_VERSION ?= 0.7.0
+APP_VERSION ?= 0.8.0
 UPDATE_REPO ?= multiratt/ma-sync
 
 LDFLAGS := -s -w -X ma-rocknix/internal/version.AppVersion=$(APP_VERSION)

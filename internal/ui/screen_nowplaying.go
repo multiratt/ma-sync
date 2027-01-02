@@ -303,6 +303,9 @@ func (a *App) renderNowPlayingFullArt(c *gfx.Canvas, snap audio.Snapshot) {
 
 	// Bottom info: Track Title, Artist Name, and Numeric Time ONLY (zero seek/progress bar).
 	timeStr := fmt.Sprintf("%s / %s", formatDuration(snap.PositionS), formatDuration(snap.DurationS))
+	if snap.DurationS == 0 && snap.Source == "cloud" {
+		timeStr = "LIVE · " + formatDuration(snap.PositionS)
+	}
 	timeW := a.fonts.MeasureWidth(timeStr, 14, true)
 	c.DrawText(c.W-22-timeW, c.H-24, timeStr, 14, true, colText)
 	c.DrawTextClipped(22, c.H-24, maxInt(100, c.W-60-timeW), tr.Artist, 14, false, colAccent)
@@ -366,17 +369,22 @@ func (a *App) renderNowPlayingClassic(c *gfx.Canvas, snap audio.Snapshot) {
 		c.DrawTextClipped(rx, artY+182, rw, "Err: "+snap.LastError, 11, true, colDanger)
 	}
 
-	// Progress bar
+	// Progress bar (or LIVE indicator for duration-less Radio)
 	barY := artY + artSz + 28
-	frac := 0.0
-	if snap.DurationS > 0 {
-		frac = float64(snap.PositionS) / float64(snap.DurationS)
+	if snap.DurationS == 0 && snap.Source == "cloud" {
+		pw := c.DrawPill(24, barY-4, "LIVE", colDanger, colText, 11)
+		c.DrawText(24+pw+12, barY+10, formatDuration(snap.PositionS)+" elapsed", 12, true, colText)
+	} else {
+		frac := 0.0
+		if snap.DurationS > 0 {
+			frac = float64(snap.PositionS) / float64(snap.DurationS)
+		}
+		c.DrawProgressBar(24, barY, c.W-48, 10, frac, colCard, colAccent)
+		c.DrawText(24, barY+26, formatDuration(snap.PositionS), 11.5, false, colMuted)
+		durStr := formatDuration(snap.DurationS)
+		dw := a.fonts.MeasureWidth(durStr, 11.5, false)
+		c.DrawText(c.W-24-dw, barY+26, durStr, 11.5, false, colMuted)
 	}
-	c.DrawProgressBar(24, barY, c.W-48, 10, frac, colCard, colAccent)
-	c.DrawText(24, barY+26, formatDuration(snap.PositionS), 11.5, false, colMuted)
-	durStr := formatDuration(snap.DurationS)
-	dw := a.fonts.MeasureWidth(durStr, 11.5, false)
-	c.DrawText(c.W-24-dw, barY+26, durStr, 11.5, false, colMuted)
 
 	stateLbl := "STOPPED"
 	stateCol := colMuted

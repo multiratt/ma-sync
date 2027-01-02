@@ -16,6 +16,8 @@ const (
 	libPlaylists libMode = iota
 	libAlbums
 	libArtists
+	libRadios
+	libPodcasts
 )
 
 type trackSource int
@@ -34,6 +36,8 @@ type libraryState struct {
 	playlists []store.Playlist
 	albums    []store.Album
 	artists   []store.Artist
+	radios    []store.Radio
+	podcasts  []store.Podcast
 	cursor    int
 	scroll    int
 }
@@ -58,6 +62,10 @@ func (a *App) openLibrary(mode libMode) {
 		ls.albums, _ = a.store.ListAlbums("", false, 400, 0)
 	case libArtists:
 		ls.artists, _ = a.store.ListArtists("", false, 400, 0)
+	case libRadios:
+		ls.radios, _ = a.store.ListRadios("", 200, 0)
+	case libPodcasts:
+		ls.podcasts, _ = a.store.ListPodcasts("", 200, 0)
 	}
 	a.library = ls
 	a.pushScreen(ScreenLibrary)
@@ -98,6 +106,10 @@ func (a *App) libraryCount() int {
 		return len(a.library.playlists)
 	case libAlbums:
 		return len(a.library.albums)
+	case libRadios:
+		return len(a.library.radios)
+	case libPodcasts:
+		return len(a.library.podcasts)
 	default:
 		return len(a.library.artists)
 	}
@@ -149,6 +161,29 @@ func (a *App) handleLibrary(act Action) {
 				a.tracks.loading = true
 				go a.fetchCollectionOnline("artist", ar.ItemID, ar.Provider, ar.URI)
 			}
+		case libRadios:
+			r := ls.radios[ls.cursor]
+			tr := store.Track{
+				URI:        r.URI,
+				ItemID:     r.ItemID,
+				Provider:   r.Provider,
+				Name:       r.Name,
+				Artist:     "Live Radio",
+				Album:      "Radio",
+				DurationS:  0,
+				ImageURL:   r.ImageURL,
+				LocalCover: r.LocalCover,
+				Favorite:   r.Favorite,
+			}
+			a.engine.PlayQueue([]store.Track{tr}, 0)
+			a.pushScreen(ScreenNowPlaying)
+		case libPodcasts:
+			pod := ls.podcasts[ls.cursor]
+			a.openTracksView(pod.Name, trackSourceCollection, pod.URI)
+			if a.offline.IsOnline() && len(a.tracks.tracks) == 0 {
+				a.tracks.loading = true
+				go a.fetchCollectionOnline("podcast", pod.ItemID, pod.Provider, pod.URI)
+			}
 		}
 	}
 }
@@ -177,6 +212,22 @@ func (a *App) fetchCollectionOnline(kind, itemID, provider, collURI string) {
 		err = e
 		for _, t := range raw {
 			items = append(items, a.offline.TrackFromMA(t))
+		}
+	case "podcast":
+		podName, podImg := collURI, ""
+		if a.library != nil {
+			for _, p := range a.library.podcasts {
+				if p.URI == collURI {
+					podName = p.Name
+					podImg = p.ImageURL
+					break
+				}
+			}
+		}
+		raw, e := a.maClient.GetPodcastEpisodes(ctx, itemID, provider)
+		err = e
+		for _, ep := range raw {
+			items = append(items, a.offline.PodcastEpisodeTrackFromMA(ep, podName, collURI, podImg))
 		}
 	}
 	a.mu.Lock()
@@ -207,23 +258,37 @@ func (a *App) fetchCollectionOnline(kind, itemID, provider, collURI string) {
 func (a *App) renderLibrary(c *gfx.Canvas) {
 	title := "Playlists"
 	iconKey := "playlists"
-	if a.library.mode == libAlbums {
+	switch a.library.mode {
+	case libAlbums:
 		title, iconKey = "Albums", "albums"
-	} else if a.library.mode == libArtists {
+	case libArtists:
 		title, iconKey = "Artists", "artists"
+	case libRadios:
+		title, iconKey = "Radio", "radio"
+	case libPodcasts:
+		title, iconKey = "Podcasts", "podcasts"
 	}
 	a.drawHeader(title)
 
 	ls := a.library
 	n := a.libraryCount()
 	bot := a.bottomInset()
-	rowH := 48
-	vis := maxInt(4, (c.H-52-bot)/rowH)
+	topY := 52
+	availH := c.H - topY - bot - 4
+	vis := maxInt(4, availH/48)
+	rowH := availH / vis
 	if ls.cursor < ls.scroll {
 		ls.scroll = ls.cursor
 	}
 	if ls.cursor >= ls.scroll+vis {
 		ls.scroll = ls.cursor - vis + 1
+	}
+	maxScroll := maxInt(0, n-vis)
+	if ls.scroll > maxScroll {
+		ls.scroll = maxScroll
+	}
+	if ls.scroll < 0 {
+		ls.scroll = 0
 	}
 
 	if n == 0 {
@@ -231,15 +296,16 @@ func (a *App) renderLibrary(c *gfx.Canvas) {
 	} else {
 		end := minInt(n, ls.scroll+vis)
 		for i := ls.scroll; i < end; i++ {
-			y := 52 + (i-ls.scroll)*rowH
+			y := topY + (i-ls.scroll)*rowH
+			boxH := rowH - 4
 			sel := i == ls.cursor
 			bg := colCard
 			if sel {
 				bg = colCardSel
 			}
-			c.FillRoundRect(14, y, c.W-28, rowH-4, 8, bg)
+			c.FillRoundRect(14, y, c.W-28, boxH, 8, bg)
 			if sel {
-				c.StrokeRoundRect(14, y, c.W-28, rowH-4, 8, colAccent)
+				c.StrokeRoundRect(14, y, c.W-28, boxH, 8, colAccent)
 			}
 			var name, sub, localCover, imgURL string
 			var setCover func(string)
@@ -259,20 +325,44 @@ func (a *App) renderLibrary(c *gfx.Canvas) {
 				name, sub = ar.Name, ar.Provider
 				localCover, imgURL = ar.LocalCover, ar.ImageURL
 				setCover = func(lp string) { _ = a.store.SetArtistLocalCover(ar.URI, lp); ls.artists[i].LocalCover = lp }
+			case libRadios:
+				r := ls.radios[i]
+				name, sub = r.Name, "Live Radio · "+r.Provider
+				localCover, imgURL = r.LocalCover, r.ImageURL
+				setCover = func(lp string) { _ = a.store.SetRadioLocalCover(r.URI, lp); ls.radios[i].LocalCover = lp }
+			case libPodcasts:
+				pod := ls.podcasts[i]
+				sub = pod.Publisher
+				if pod.TotalEpisodes > 0 {
+					if sub != "" {
+						sub += fmt.Sprintf(" · %d episodes", pod.TotalEpisodes)
+					} else {
+						sub = fmt.Sprintf("%d episodes", pod.TotalEpisodes)
+					}
+				}
+				name = pod.Name
+				localCover, imgURL = pod.LocalCover, pod.ImageURL
+				setCover = func(lp string) { _ = a.store.SetPodcastLocalCover(pod.URI, lp); ls.podcasts[i].LocalCover = lp }
 			}
+			iconSz := minInt(36, maxInt(28, boxH-10))
 			if img := a.cachedImage(localCover); img != nil {
-				c.BlitImageFit(img, 20, y+5, 34, 34)
+				c.BlitImageFit(img, 20, y+(boxH-iconSz)/2, iconSz, iconSz)
 			} else {
-				gfx.DrawMusicIcon(c, iconKey, 20, y+5, 34)
+				gfx.DrawMusicIcon(c, iconKey, 20, y+(boxH-iconSz)/2, iconSz)
 				if localCover == "" && imgURL != "" {
 					a.ensureCoverAsync(imgURL, setCover)
 				}
 			}
-			c.DrawTextClipped(64, y+19, c.W-92, name, 13.5, true, colText)
-			c.DrawTextClipped(64, y+35, c.W-92, sub, 10.5, false, colMuted)
+			midY := y + boxH/2
+			c.DrawTextClipped(20+iconSz+10, midY-2, c.W-92, name, 13.5, true, colText)
+			c.DrawTextClipped(20+iconSz+10, midY+13, c.W-92, sub, 10.5, false, colMuted)
 		}
 	}
-	a.drawFooter("A: Open  L1/R1: Page  Y: Sync Library  B: Back")
+	legend := "A: Open  L1/R1: Page  Y: Sync Library  B: Back"
+	if ls.mode == libRadios {
+		legend = "A: Play Live  L1/R1: Page  Y: Sync Library  B: Back"
+	}
+	a.drawFooter(legend)
 }
 
 func (a *App) handleTracks(act Action) {
@@ -350,13 +440,22 @@ func (a *App) renderTracks(c *gfx.Canvas) {
 	ts := a.tracks
 	a.drawHeader(ts.title)
 	bot := a.bottomInset()
-	rowH := 48
-	vis := maxInt(4, (c.H-52-bot)/rowH)
+	topY := 52
+	availH := c.H - topY - bot - 4
+	vis := maxInt(4, availH/48)
+	rowH := availH / vis
 	if ts.cursor < ts.scroll {
 		ts.scroll = ts.cursor
 	}
 	if ts.cursor >= ts.scroll+vis {
 		ts.scroll = ts.cursor - vis + 1
+	}
+	maxScroll := maxInt(0, len(ts.tracks)-vis)
+	if ts.scroll > maxScroll {
+		ts.scroll = maxScroll
+	}
+	if ts.scroll < 0 {
+		ts.scroll = 0
 	}
 
 	if len(ts.tracks) == 0 {
@@ -371,20 +470,22 @@ func (a *App) renderTracks(c *gfx.Canvas) {
 		end := minInt(len(ts.tracks), ts.scroll+vis)
 		for i := ts.scroll; i < end; i++ {
 			tr := ts.tracks[i]
-			y := 52 + (i-ts.scroll)*rowH
+			y := topY + (i-ts.scroll)*rowH
+			boxH := rowH - 4
 			sel := i == ts.cursor
 			bg := colCard
 			if sel {
 				bg = colCardSel
 			}
-			c.FillRoundRect(14, y, c.W-28, rowH-4, 8, bg)
+			c.FillRoundRect(14, y, c.W-28, boxH, 8, bg)
 			if sel {
-				c.StrokeRoundRect(14, y, c.W-28, rowH-4, 8, colAccent)
+				c.StrokeRoundRect(14, y, c.W-28, boxH, 8, colAccent)
 			}
+			iconSz := minInt(36, maxInt(28, boxH-10))
 			if img := a.cachedImage(tr.LocalCover); img != nil {
-				c.BlitImageFit(img, 20, y+5, 34, 34)
+				c.BlitImageFit(img, 20, y+(boxH-iconSz)/2, iconSz, iconSz)
 			} else {
-				gfx.DrawMusicIcon(c, "nowplaying", 20, y+5, 34)
+				gfx.DrawMusicIcon(c, "nowplaying", 20, y+(boxH-iconSz)/2, iconSz)
 				if tr.LocalCover == "" && tr.ImageURL != "" {
 					idx := i
 					uri := tr.URI
@@ -400,7 +501,8 @@ func (a *App) renderTracks(c *gfx.Canvas) {
 			if tr.Favorite {
 				prefix = "★ "
 			}
-			c.DrawTextClipped(64, y+19, c.W-188, prefix+tr.Name, 13, true, colText)
+			midY := y + boxH/2
+			c.DrawTextClipped(20+iconSz+10, midY-2, c.W-188, prefix+tr.Name, 13, true, colText)
 			sub := tr.Artist
 			if tr.Album != "" {
 				if sub != "" {
@@ -409,7 +511,7 @@ func (a *App) renderTracks(c *gfx.Canvas) {
 					sub = tr.Album
 				}
 			}
-			c.DrawTextClipped(64, y+35, c.W-188, sub, 10.5, false, colMuted)
+			c.DrawTextClipped(20+iconSz+10, midY+13, c.W-188, sub, 10.5, false, colMuted)
 
 			badge, bbg, bfg := "CLOUD", colPanel, colAccent
 			switch {
@@ -425,7 +527,7 @@ func (a *App) renderTracks(c *gfx.Canvas) {
 				badge, bbg, bfg = "QUEUED", colWarnDim, colWarn
 			}
 			bw := a.fonts.MeasureWidth(badge, 9.5, true) + 14
-			c.DrawPill(c.W-24-bw, y+12, badge, bbg, bfg, 9.5)
+			c.DrawPill(c.W-24-bw, y+(boxH-18)/2, badge, bbg, bfg, 9.5)
 		}
 	}
 	legend := "A: Play  X: ★Fav  Y: ⬇Pin/Unpin  L1/R1: Page  B: Back"

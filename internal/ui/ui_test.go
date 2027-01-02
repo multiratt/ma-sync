@@ -124,6 +124,32 @@ func TestRenderAllScreensAndThaiText(t *testing.T) {
 	}
 	app.handleNowPlaying(ActionBack)
 
+	// Verify List -> Grid switch clamps scroll immediately without blank screen
+	app.screen = ScreenHome
+	app.cfg.HomeLayout = "list"
+	app.home.cursor = 11
+	app.home.scroll = 8
+	app.render()
+	app.cfg.HomeLayout = "grid"
+	app.render()
+	if app.home.scroll*app.homeCols() >= len(app.homeTiles()) {
+		t.Fatalf("expected Grid scroll clamped into valid range, got scroll=%d cols=%d total=%d", app.home.scroll, app.homeCols(), len(app.homeTiles()))
+	}
+
+	// Verify Radio & Podcasts library screens + live Radio Now Playing (classic & full_art)
+	_ = st.UpsertRadios([]store.Radio{{URI: "library://radio/1", ItemID: "1", Provider: "library", Name: "Jazz FM"}})
+	_ = st.UpsertPodcasts([]store.Podcast{{URI: "library://podcast/1", ItemID: "1", Provider: "library", Name: "Sample Pod", Publisher: "Host", TotalEpisodes: 5}})
+	app.openLibrary(libRadios)
+	app.render()
+	app.openLibrary(libPodcasts)
+	app.render()
+	app.engine.PlayQueue([]store.Track{{URI: "library://radio/1", ItemID: "1", Provider: "library", Name: "Jazz FM", Artist: "Live Radio", DurationS: 0}}, 0)
+	app.screen = ScreenNowPlaying
+	app.cfg.NowPlayingStyle = "classic"
+	app.render()
+	app.cfg.NowPlayingStyle = "full_art"
+	app.render()
+
 	// Verify Pocket Lock overlay
 	app.enterPocketLock()
 	app.render()

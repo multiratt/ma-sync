@@ -26,6 +26,10 @@ func TileAccentColor(key string) color.RGBA {
 		return color.RGBA{120, 210, 196, 255}
 	case "sd":
 		return color.RGBA{210, 140, 88, 255}
+	case "radio":
+		return color.RGBA{242, 153, 74, 255}
+	case "podcasts":
+		return color.RGBA{187, 107, 217, 255}
 	default:
 		return color.RGBA{142, 155, 174, 255}
 	}
@@ -108,6 +112,22 @@ func DrawMusicIcon(c *Canvas, key string, x, y, size int) {
 		c.FillRect(cx-u, cy-u*2, u/2, u, bg)
 		c.FillRect(cx, cy-u*2, u/2, u, bg)
 		c.FillRect(cx+u, cy-u*2, u/2, u, bg)
+	case "radio":
+		// Antenna + radio body
+		c.FillRoundRect(cx-u*3, cy-u, u*6, u*4, u/2, col)
+		c.FillCircle(cx-u, cy+u, u, bg)
+		c.FillRect(cx+u, cy, u, u/2, bg)
+		c.FillRect(cx+u, cy+u, u, u/2, bg)
+		c.FillRect(cx-1, cy-u*3, 2, u*2, col)
+		c.FillCircle(cx, cy-u*3, max(2, u/2), col)
+	case "podcasts":
+		// Microphone capsule + stand
+		c.FillRoundRect(cx-u, cy-u*3, u*2, u*4, u, col)
+		c.FillRect(cx-u*2, cy, max(2, u/2), u+u/2, col)
+		c.FillRect(cx+u+u/2, cy, max(2, u/2), u+u/2, col)
+		c.FillRect(cx-u*2, cy+u+u/2, u*4, max(2, u/2), col)
+		c.FillRect(cx-1, cy+u*2, 2, u, col)
+		c.FillRect(cx-u*2, cy+u*3, u*4, max(2, u/2), col)
 	default: // settings
 		c.FillCircle(cx, cy, u*2+u/2, col)
 		c.FillCircle(cx, cy, u, bg)

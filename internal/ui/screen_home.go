@@ -28,6 +28,14 @@ func (a *App) homeTiles() []homeTile {
 	if snap.Track != nil {
 		npSub = snap.Track.Name
 	}
+	radioSub := "Live Streams"
+	if rc := a.store.CountRadios(); rc > 0 {
+		radioSub = fmt.Sprintf("%d stations", rc)
+	}
+	podSub := "Shows & Episodes"
+	if pc := a.store.CountPodcasts(); pc > 0 {
+		podSub = fmt.Sprintf("%d shows", pc)
+	}
 	return []homeTile{
 		{"nowplaying", "Now Playing", npSub, func() { a.pushScreen(ScreenNowPlaying) }},
 		{"search", "Search", "OSK / Phone Thai", func() { a.openSearch() }},
@@ -36,6 +44,8 @@ func (a *App) homeTiles() []homeTile {
 		{"playlists", "Playlists", "Library & Saved", func() { a.openLibrary(libPlaylists) }},
 		{"albums", "Albums", "Browse Albums", func() { a.openLibrary(libAlbums) }},
 		{"artists", "Artists", "Browse Artists", func() { a.openLibrary(libArtists) }},
+		{"radio", "Radio", radioSub, func() { a.openLibrary(libRadios) }},
+		{"podcasts", "Podcasts", podSub, func() { a.openLibrary(libPodcasts) }},
 		{"favorites", "Favorites", "Starred Tracks", func() { a.openTracksView("Favorites", trackSourceFavorites, "") }},
 		{"recent", "Recently Played", "History", func() { a.openTracksView("Recently Played", trackSourceRecent, "") }},
 		{"players", "Speakers", snap.PlayerName, func() { a.openPlayers() }},
@@ -104,11 +114,19 @@ func (a *App) handleHome(act Action) {
 		}
 		visRows := 3
 		curRow := h.cursor / cols
+		totalRows := (total + cols - 1) / cols
 		if curRow < h.scroll {
 			h.scroll = curRow
 		}
 		if curRow >= h.scroll+visRows {
 			h.scroll = curRow - visRows + 1
+		}
+		maxScroll := maxInt(0, totalRows-visRows)
+		if h.scroll > maxScroll {
+			h.scroll = maxScroll
+		}
+		if h.scroll < 0 {
+			h.scroll = 0
 		}
 		return
 	}
@@ -154,6 +172,16 @@ func (a *App) renderHome(c *gfx.Canvas) {
 	tiles := a.homeTiles()
 	h := a.home
 	bot := a.bottomInset()
+	if len(tiles) == 0 {
+		a.drawFooter("A: Open  X: Sync  Y: Player  M/F/P: Pocket Lock  Sel: Settings  B: Quit")
+		return
+	}
+	if h.cursor >= len(tiles) {
+		h.cursor = len(tiles) - 1
+	}
+	if h.cursor < 0 {
+		h.cursor = 0
+	}
 
 	if a.cfg.HomeLayout != "list" {
 		cols := a.homeCols()
@@ -164,6 +192,23 @@ func (a *App) renderHome(c *gfx.Canvas) {
 		cardH := maxInt(76, (availH-(visRows-1)*gap)/visRows)
 		cardW := (c.W - padX*2 - (cols-1)*gap) / cols
 		iconSz := minInt(cardH-46, 56)
+
+		// Always clamp scroll & cursor visibility so List -> Grid never renders blank.
+		totalRows := (len(tiles) + cols - 1) / cols
+		curRow := h.cursor / cols
+		if curRow < h.scroll {
+			h.scroll = curRow
+		}
+		if curRow >= h.scroll+visRows {
+			h.scroll = curRow - visRows + 1
+		}
+		maxScroll := maxInt(0, totalRows-visRows)
+		if h.scroll > maxScroll {
+			h.scroll = maxScroll
+		}
+		if h.scroll < 0 {
+			h.scroll = 0
+		}
 
 		start := h.scroll * cols
 		end := minInt(len(tiles), start+visRows*cols)
@@ -190,30 +235,42 @@ func (a *App) renderHome(c *gfx.Canvas) {
 			c.DrawTextClipped(x+(cardW-sw)/2, y+cardH-8, cardW-12, t.sub, 9.5, false, colMuted)
 		}
 	} else {
-		rowH := 44
-		vis := maxInt(4, (c.H-52-bot)/rowH)
+		topY := 52
+		availH := c.H - topY - bot - 4
+		vis := maxInt(4, availH/44)
+		rowH := availH / vis
 		if h.cursor < h.scroll {
 			h.scroll = h.cursor
 		}
 		if h.cursor >= h.scroll+vis {
 			h.scroll = h.cursor - vis + 1
 		}
+		maxScroll := maxInt(0, len(tiles)-vis)
+		if h.scroll > maxScroll {
+			h.scroll = maxScroll
+		}
+		if h.scroll < 0 {
+			h.scroll = 0
+		}
 		end := minInt(len(tiles), h.scroll+vis)
 		for i := h.scroll; i < end; i++ {
 			t := tiles[i]
-			y := 52 + (i-h.scroll)*rowH
+			y := topY + (i-h.scroll)*rowH
+			boxH := rowH - 4
 			sel := i == h.cursor
 			bg := colCard
 			if sel {
 				bg = colCardSel
 			}
-			c.FillRoundRect(14, y, c.W-28, rowH-4, 8, bg)
+			c.FillRoundRect(14, y, c.W-28, boxH, 8, bg)
 			if sel {
-				c.StrokeRoundRect(14, y, c.W-28, rowH-4, 8, colAccent)
+				c.StrokeRoundRect(14, y, c.W-28, boxH, 8, colAccent)
 			}
-			gfx.DrawMusicIcon(c, t.icon, 22, y+5, 30)
-			c.DrawTextClipped(62, y+18, c.W-90, t.title, 13.5, true, colText)
-			c.DrawTextClipped(62, y+33, c.W-90, t.sub, 10.5, false, colMuted)
+			iconSz := minInt(32, maxInt(24, boxH-10))
+			gfx.DrawMusicIcon(c, t.icon, 22, y+(boxH-iconSz)/2, iconSz)
+			midY := y + boxH/2
+			c.DrawTextClipped(22+iconSz+12, midY-2, c.W-90, t.title, 13.5, true, colText)
+			c.DrawTextClipped(22+iconSz+12, midY+13, c.W-90, t.sub, 10.5, false, colMuted)
 		}
 	}
 
