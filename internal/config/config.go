@@ -45,6 +45,7 @@ type Config struct {
 	MaxCacheMB        int    `json:"max_cache_mb"` // 0 = unlimited
 	AutoSyncOnStartup bool   `json:"auto_sync_on_startup"`
 	AutoSyncReconnect bool   `json:"auto_sync_on_reconnect"`
+	SyncMode          string `json:"sync_mode,omitempty"` // "fast" | "full"
 	Volume            int    `json:"volume"` // 0..100
 	Muted             bool   `json:"muted"`
 	Shuffle           bool   `json:"shuffle"`
@@ -150,6 +151,7 @@ func Default(appDir string) *Config {
 		MaxCacheMB:        DefaultCacheMaxMB,
 		AutoSyncOnStartup: true,
 		AutoSyncReconnect: true,
+		SyncMode:          "fast",
 		Volume:            80,
 		Muted:             false,
 		Shuffle:           false,
@@ -219,6 +221,9 @@ func (c *Config) normalize() {
 	case "opus_low", "opus_high", "flac":
 	default:
 		c.StreamQuality = DefaultStreamQuality
+	}
+	if c.SyncMode != "full" {
+		c.SyncMode = "fast"
 	}
 	if c.MaxCacheMB < 0 {
 		c.MaxCacheMB = 0

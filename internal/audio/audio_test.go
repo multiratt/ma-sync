@@ -14,6 +14,7 @@ import (
 
 	"github.com/tphakala/go-opus/opus"
 
+	"ma-rocknix/internal/config"
 	"ma-rocknix/internal/ma"
 	"ma-rocknix/internal/sendspin"
 	"ma-rocknix/internal/store"
@@ -583,5 +584,169 @@ func TestChunkTimestampLockAndLiveRadioNoSeek(t *testing.T) {
 	live.SeekDelta(10)
 	if live.pendingSeekActive || live.seeking {
 		t.Fatal("expected SeekDelta to be ignored for live radio (durS==0)")
+	}
+}
+
+func TestShuffleRepeatOffStopsWithoutRepeatingAndNextPrevFollowOrder(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	cfg.Shuffle = true
+	cfg.RepeatMode = "off"
+	e := NewEngine(cfg, nil, ma.NewClient("", "", false), func() bool { return false })
+	defer e.Close()
+
+	tracks := []store.Track{
+		{URI: "t:0", Name: "Zero"},
+		{URI: "t:1", Name: "One"},
+		{URI: "t:2", Name: "Two"},
+		{URI: "t:3", Name: "Three"},
+		{URI: "t:4", Name: "Four"},
+	}
+	e.mu.Lock()
+	e.queue = tracks
+	e.queueIndex = 2
+	e.rebuildPlayOrderLocked(true)
+	order := append([]int(nil), e.playOrder...)
+	if len(order) != len(tracks) || order[0] != 2 || e.orderPos != 0 {
+		e.mu.Unlock()
+		t.Fatalf("invalid shuffle playOrder=%v orderPos=%d", order, e.orderPos)
+	}
+	e.state = StatePlaying
+	e.mu.Unlock()
+
+	seen := map[int]bool{2: true}
+	for step := 1; step < len(tracks); step++ {
+		e.advanceOnTrackEnd()
+		e.mu.Lock()
+		idx := e.queueIndex
+		e.mu.Unlock()
+		if seen[idx] {
+			t.Fatalf("shuffle repeated track idx=%d before completing cycle (order=%v)", idx, order)
+		}
+		seen[idx] = true
+		if idx != order[step] {
+			t.Fatalf("step %d got idx=%d want order=%d", step, idx, order[step])
+		}
+	}
+	// After the last track with repeat == "off", engine MUST stop cleanly.
+	e.advanceOnTrackEnd()
+	if snap := e.Snapshot(); snap.State != StateStopped {
+		t.Fatalf("expected StateStopped at end of shuffle queue with repeat=off, got %s", snap.State)
+	}
+
+	// Verify Next / Previous follow playOrder deterministically.
+	e.mu.Lock()
+	e.orderPos = 1
+	e.queueIndex = e.playOrder[1]
+	wantNext := e.playOrder[2]
+	wantPrev := e.playOrder[1]
+	e.mu.Unlock()
+	e.Next()
+	if got := e.Snapshot().QueueIndex; got != wantNext {
+		t.Fatalf("Next() got idx=%d want %d", got, wantNext)
+	}
+	e.Previous()
+	if got := e.Snapshot().QueueIndex; got != wantPrev {
+		t.Fatalf("Previous() got idx=%d want %d", got, wantPrev)
+	}
+}
+
+func TestSwitchPlayerTransferAndSeparateAndDedupeHelpers(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	cfg.DeviceName = "Anbernic RG353V"
+	e := NewEngine(cfg, nil, ma.NewClient("", "", false), func() bool { return false })
+	defer e.Close()
+
+	e.mu.Lock()
+	e.resolvedPlayerID = "pl-self-01"
+	e.mu.Unlock()
+
+	// Dedupe helpers
+	selfP := ma.PlayerState{PlayerID: "pl-self-01", Name: "Anbernic RG353V", Provider: "sendspin", Available: true}
+	if !e.IsThisDevicePlayer(selfP) {
+		t.Fatal("expected resolved self player recognized")
+	}
+	uuidP := ma.PlayerState{
+		PlayerID:   "pl-other",
+		Provider:   "sendspin",
+		DeviceInfo: &ma.PlayerDeviceInfo{Identifiers: map[string]string{"uuid": cfg.ClientID}},
+	}
+	if !e.IsThisDevicePlayer(uuidP) {
+		t.Fatal("expected ClientID uuid match recognized as self")
+	}
+	staleP := ma.PlayerState{
+		PlayerID:    "pl-stale",
+		DisplayName: "Anbernic RG353V (Sync)",
+		Provider:    "sendspin",
+		Available:   false,
+		DeviceInfo:  &ma.PlayerDeviceInfo{Model: "MA-Sync ROCKNIX"},
+	}
+	if !e.IsStaleSelfDuplicate(staleP) {
+		t.Fatal("expected offline stale MA-Sync duplicate detected")
+	}
+	otherPhone := ma.PlayerState{
+		PlayerID:    "phone-1",
+		DisplayName: "My Phone",
+		Provider:    "sendspin",
+		Available:   false,
+		DeviceInfo:  &ma.PlayerDeviceInfo{Model: "Mobile Application"},
+	}
+	if e.IsStaleSelfDuplicate(otherPhone) {
+		t.Fatal("must not hide other offline sendspin devices")
+	}
+
+	// SwitchPlayer separate resets playback cleanly without sending raw ClientID.
+	e.mu.Lock()
+	e.activePlayer = "remote-spk-1"
+	e.playerName = "Living Room"
+	e.source = "remote"
+	e.state = StatePlaying
+	e.queue = []store.Track{{URI: "library://track/1", Name: "Song"}}
+	e.queueIndex = 0
+	e.mu.Unlock()
+
+	e.SwitchPlayer("pl-self-01", "Anbernic RG353V", false)
+	snap := e.Snapshot()
+	if snap.ActivePlayer != "" || snap.PlayerName != "This Device" || snap.State != StateStopped || snap.Source != "" {
+		t.Fatalf("expected normalized clean reset on separate switch to self, got %+v", snap)
+	}
+	if got := e.currentCloudQueueID(); got != "pl-self-01" {
+		t.Fatalf("expected currentCloudQueueID()=pl-self-01, got %q", got)
+	}
+
+	// Ensure unresolved local queue never returns raw ClientID.
+	e.mu.Lock()
+	e.resolvedPlayerID = ""
+	e.mu.Unlock()
+	if got := e.currentCloudQueueID(); got != "" {
+		t.Fatalf("expected empty queue ID when unresolved (never raw ClientID), got %q", got)
+	}
+}
+
+func TestAttachSessionAndRemoteLiveRadioNoSeek(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	e := NewEngine(cfg, nil, ma.NewClient("", "", false), func() bool { return false })
+	defer e.Close()
+
+	e.AttachSession(ActiveSession{
+		QueueID:    "remote-q1",
+		PlayerID:   "remote-q1",
+		PlayerName: "Kitchen Speaker",
+		State:      "playing",
+		Track:      store.Track{URI: "library://radio/2", Name: "Jazz Live", DurationS: 0},
+		ElapsedS:   45,
+		DurationS:  0,
+		Volume:     62,
+	})
+	snap := e.Snapshot()
+	if snap.ActivePlayer != "remote-q1" || snap.PlayerName != "Kitchen Speaker" || snap.Source != "remote" || snap.State != StatePlaying || snap.Volume != 62 {
+		t.Fatalf("unexpected attached session snapshot: %+v", snap)
+	}
+	// Remote live radio seek must be a no-op.
+	e.SeekDelta(10)
+	if e.pendingSeekActive || e.seeking {
+		t.Fatal("expected remote live radio SeekDelta to be ignored")
 	}
 }

@@ -300,10 +300,17 @@ func (a *App) renderNowPlayingFullArt(c *gfx.Canvas, snap audio.Snapshot) {
 	if tr.Favorite {
 		drawRightPill("★", pillBg, colWarn)
 	}
+	spkName := strings.TrimSpace(snap.PlayerName)
+	if spkName == "" {
+		spkName = "This Device"
+	}
+	maxSpkW := maxInt(80, px-26)
+	spkLbl := a.fonts.Truncate("♪ "+spkName, 10.5, true, maxSpkW-14)
+	c.DrawPill(16, 14, spkLbl, pillBg, colText, 10.5)
 
 	// Bottom info: Track Title, Artist Name, and Numeric Time ONLY (zero seek/progress bar).
 	timeStr := fmt.Sprintf("%s / %s", formatDuration(snap.PositionS), formatDuration(snap.DurationS))
-	if snap.DurationS == 0 && snap.Source == "cloud" {
+	if snap.DurationS == 0 && (snap.Source == "cloud" || snap.Source == "remote") {
 		timeStr = "LIVE · " + formatDuration(snap.PositionS)
 	}
 	timeW := a.fonts.MeasureWidth(timeStr, 14, true)
@@ -371,7 +378,7 @@ func (a *App) renderNowPlayingClassic(c *gfx.Canvas, snap audio.Snapshot) {
 
 	// Progress bar (or LIVE indicator for duration-less Radio)
 	barY := artY + artSz + 28
-	if snap.DurationS == 0 && snap.Source == "cloud" {
+	if snap.DurationS == 0 && (snap.Source == "cloud" || snap.Source == "remote") {
 		pw := c.DrawPill(24, barY-4, "LIVE", colDanger, colText, 11)
 		c.DrawText(24+pw+12, barY+10, formatDuration(snap.PositionS)+" elapsed", 12, true, colText)
 	} else {

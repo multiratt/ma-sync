@@ -2,10 +2,13 @@ package ui
 
 import (
 	"fmt"
+	"image"
 	"image/color"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/skip2/go-qrcode"
 
 	"ma-rocknix/internal/logging"
 	"ma-rocknix/internal/store"
@@ -22,7 +25,9 @@ type settingsState struct {
 	showHistory      bool
 	history          []store.SyncHistoryEntry
 	showLogs         bool
-	showUpdate       bool
+	showSDManager    bool
+	sdQR             image.Image
+	sdURL            string
 	logLines         []string
 	logTotalBytes    int64
 	logScroll        int
@@ -149,10 +154,22 @@ func (a *App) settingsItems() []settingItem {
 		if a.cfg.MaxCacheMB > 0 {
 			cacheStr = fmt.Sprintf("%d MB", a.cfg.MaxCacheMB)
 		}
+		syncModeVal := "Fast (Diff)"
+		manualVal := "Fast"
+		if a.cfg.SyncMode == "full" {
+			syncModeVal = "Full (All)"
+			manualVal = "Full"
+		}
+		if !a.offline.IsOnline() {
+			manualVal = "Offline"
+		}
 		return []settingItem{
 			{id: "auto_cache", label: "Auto Cache-on-Play", val: onoff(a.cfg.AutoCacheOnPlay)},
 			{id: "max_cache", label: "Max Unpinned Cache", val: cacheStr},
 			{id: "auto_sync", label: "Auto-Sync on Startup", val: onoff(a.cfg.AutoSyncOnStartup)},
+			{id: "sync_mode", label: "Sync Mode", val: syncModeVal},
+			{id: "manual_sync", label: "Sync Library Now", val: manualVal},
+			{id: "sd_manager", label: "SD Card Music Manager (QR)", val: "Open QR"},
 			{id: "sync_history", label: "View Sync History", val: "Open"},
 		}
 	case 2: // Display & Input
@@ -233,32 +250,38 @@ func (a *App) sleepTimerLabel() string {
 	return fmt.Sprintf("%dm left", rem)
 }
 
+func (a *App) openSDManagerModal() {
+	a.startPhoneServer()
+	url := ""
+	var qr image.Image
+	if a.webSrv != nil {
+		url = a.webSrv.SDManagerURL()
+		if url != "" {
+			if q, err := qrcode.New(url, qrcode.Medium); err == nil {
+				qr = q.Image(180)
+			}
+		}
+	}
+	a.settings.sdURL = url
+	a.settings.sdQR = qr
+	a.settings.showSDManager = true
+}
+
 func (a *App) handleSettings(act Action) {
 	s := a.settings
-	if s.showUpdate {
-		a.mu.Lock()
-		dl := a.updateDL
-		info := a.updateInfo
-		a.mu.Unlock()
-		if dl {
-			return
-		}
+	if s.showSDManager {
 		switch act {
 		case ActionBack:
-			s.showUpdate = false
-		case ActionX:
-			if info != nil && info.LatestVersion != "" {
-				a.cfg.SkippedVersion = info.LatestVersion
-				_ = a.cfg.Save()
-				s.showUpdate = false
-				a.showToast("Skipped v"+info.LatestVersion, colMuted, 2*time.Second)
-			}
-		case ActionConfirm:
-			if info != nil && info.HasUpdate {
-				a.startInstallUpdate()
-			} else {
-				s.showUpdate = false
-			}
+			s.showSDManager = false
+		case ActionY:
+			a.runTask("Scan SD Card", "Scanning local music directory...", func(say func(string)) {
+				n, err := a.offline.ScanSDMusic()
+				if err != nil {
+					a.showToast("SD scan failed: "+err.Error(), colDanger, 3*time.Second)
+					return
+				}
+				a.showToast(fmt.Sprintf("SD Card: %d local track(s)", n), colSuccess, 2*time.Second)
+			})
 		}
 		return
 	}
@@ -385,6 +408,18 @@ func (a *App) activateSetting(id string) {
 		}
 	case "auto_sync":
 		a.cfg.AutoSyncOnStartup = !a.cfg.AutoSyncOnStartup
+	case "sync_mode":
+		if a.cfg.SyncMode == "full" {
+			a.cfg.SyncMode = "fast"
+		} else {
+			a.cfg.SyncMode = "full"
+		}
+	case "manual_sync":
+		a.triggerSyncCatalog()
+		return
+	case "sd_manager":
+		a.openSDManagerModal()
+		return
 	case "sync_history":
 		a.settings.history, _ = a.store.ListSyncHistory(20)
 		a.settings.showHistory = true
@@ -436,10 +471,12 @@ func (a *App) activateSetting(id string) {
 		return
 	case "check_update":
 		a.mu.Lock()
-		hasUpd := a.updateInfo != nil && a.updateInfo.HasUpdate
+		info := a.updateInfo
 		a.mu.Unlock()
-		if hasUpd {
-			a.settings.showUpdate = true
+		if info != nil && info.HasUpdate {
+			a.mu.Lock()
+			a.updateModal = &updateModalState{Info: info, Cursor: 0}
+			a.mu.Unlock()
 		} else {
 			a.checkForUpdateAsync(true)
 		}
@@ -496,8 +533,39 @@ func (a *App) activateSetting(id string) {
 
 func (a *App) renderSettings(c *gfx.Canvas) {
 	s := a.settings
-	if s.showUpdate {
-		a.renderUpdateModal(c)
+	if s.showSDManager {
+		a.drawHeader("SD Card Music Manager")
+		stats, _ := a.store.GetCacheStats()
+		mw := minInt(560, c.W-32)
+		mh := minInt(300, c.H-100)
+		mx := (c.W - mw) / 2
+		my := (c.H - mh) / 2
+		c.FillRoundRect(mx, my, mw, mh, 12, colPanel)
+		c.StrokeRoundRect(mx, my, mw, mh, 12, colAccent)
+		qi := minInt(172, mh-52)
+		qx := mx + 20
+		qy := my + (mh-qi)/2
+		if s.sdQR != nil {
+			c.FillRoundRect(qx-4, qy-4, qi+8, qi+8, 8, color.RGBA{255, 255, 255, 255})
+			c.BlitImageFit(s.sdQR, qx, qy, qi, qi)
+		} else {
+			c.FillRoundRect(qx, qy, qi, qi, 8, colCard)
+			c.DrawTextClipped(qx+12, qy+qi/2, qi-24, "No LAN IP", 12, true, colWarn)
+		}
+		rx := qx + qi + 22
+		rw := mx + mw - rx - 18
+		c.DrawTextClipped(rx, my+42, rw, "Upload / Manage SD Card Music", 14.5, true, colAccent)
+		c.DrawTextClipped(rx, my+68, rw, "1. Connect phone/PC to same Wi-Fi", 11.5, false, colText)
+		c.DrawTextClipped(rx, my+90, rw, "2. Scan QR or open URL:", 11.5, false, colMuted)
+		urlTxt := s.sdURL
+		if urlTxt == "" {
+			urlTxt = "(Waiting for Wi-Fi / LAN IP)"
+		}
+		c.DrawWrappedText(rx, my+114, rw, 3, urlTxt, 11, true, colAccent)
+		c.DrawTextClipped(rx, my+mh-58, rw, "Folder: "+a.cfg.MusicDir, 10.5, false, colMuted)
+		c.DrawTextClipped(rx, my+mh-38, rw, fmt.Sprintf("Local tracks indexed: %d", stats.SDLocalCount), 11, false, colSuccess)
+		c.DrawTextClipped(rx, my+mh-18, rw, "Local play — does not use MA server", 10, false, colMuted)
+		a.drawFooter("Y: Rescan SD Now  B: Back")
 		return
 	}
 	if s.showLogs {
@@ -641,60 +709,4 @@ func (a *App) renderSettings(c *gfx.Canvas) {
 		c.DrawText(c.W-28-tw, y+21, it.val, 11.5, false, colAccent)
 	}
 	a.drawFooter("L1/R1: Category  Up/Dn: Move  A/L/R: Change  B: Back")
-}
-
-func (a *App) renderUpdateModal(c *gfx.Canvas) {
-	a.drawHeader("App Update")
-	a.mu.Lock()
-	info := a.updateInfo
-	dl := a.updateDL
-	doneB := a.updateDLBytes
-	totB := a.updateDLTotal
-	dlErr := a.updateDLErr
-	a.mu.Unlock()
-
-	mw := minInt(520, c.W-40)
-	mh := minInt(300, c.H-100)
-	mx := (c.W - mw) / 2
-	my := (c.H - mh) / 2
-	c.FillRoundRect(mx, my, mw, mh, 12, colPanel)
-	c.StrokeRoundRect(mx, my, mw, mh, 12, colAccent)
-
-	if info == nil {
-		c.DrawText(mx+22, my+44, "No update info loaded.", 14, true, colMuted)
-		a.drawFooter("B: Back")
-		return
-	}
-	c.DrawTextClipped(mx+22, my+36, mw-44, fmt.Sprintf("v%s  ->  v%s", info.CurrentVersion, info.LatestVersion), 17, true, colAccent)
-	c.DrawTextClipped(mx+22, my+60, mw-44, fmt.Sprintf("Asset: %s (%s)", info.AssetName, formatBytes(info.AssetSize)), 11, false, colMuted)
-
-	ny := my + 86
-	if len(info.ShortNotes) > 0 {
-		for _, n := range info.ShortNotes {
-			if ny > my+mh-82 {
-				break
-			}
-			c.DrawTextClipped(mx+24, ny, mw-48, "• "+n, 11.5, false, colText)
-			ny += 20
-		}
-	} else {
-		c.DrawTextClipped(mx+24, ny, mw-48, "New release ready to download and install.", 11.5, false, colText)
-	}
-
-	if dl {
-		pct := 0.0
-		if totB > 0 {
-			pct = float64(doneB) / float64(totB)
-		}
-		c.DrawTextClipped(mx+22, my+mh-54, mw-44, fmt.Sprintf("Downloading... %s / %s (%.0f%%)", formatBytes(doneB), formatBytes(totB), pct*100), 11.5, true, colAccent)
-		c.DrawProgressBar(mx+22, my+mh-38, mw-44, 14, pct, colCard, colAccent)
-		a.drawFooter("Downloading update — please wait...")
-		return
-	}
-	if dlErr != "" {
-		c.DrawTextClipped(mx+22, my+mh-34, mw-44, "Error: "+dlErr, 11.5, true, colDanger)
-		a.drawFooter("A: Retry  X: Skip Version  B: Back")
-		return
-	}
-	a.drawFooter("A: Download & Install  X: Skip Version  B: Later")
 }

@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -81,5 +85,96 @@ func TestWebSetupAndCompanion(t *testing.T) {
 	res := <-saved
 	if res.Token != "tok-123" || res.StreamQuality != "flac" {
 		t.Fatalf("unexpected saved result: %+v", res)
+	}
+}
+
+func TestSDCardManagerAPIUploadMkdirRenameDeleteAndPathTraversal(t *testing.T) {
+	dir := t.TempDir()
+	musicDir := filepath.Join(dir, "music")
+	cfg := config.Default(dir)
+	cfg.MusicDir = musicDir
+	rescans := 0
+
+	srv, err := startWithAddr(cfg, "127.0.0.1:0", nil, nil, CompanionHooks{
+		SDMusicDir: musicDir,
+		OnSDChanged: func() (int, error) {
+			rescans++
+			return rescans, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	base := "http://" + srv.listener.Addr().String()
+	tok := srv.Token()
+
+	// Auth required
+	if resp, err := http.Get(base + "/sd"); err != nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on /sd without token, got %v %v", resp, err)
+	}
+	if resp, err := http.Get(base + "/sd?t=" + tok); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /sd with token, got %v %v", resp, err)
+	}
+
+	// Path traversal rejected
+	if resp, err := http.Get(base + "/api/sd/list?t=" + tok + "&path=../../etc"); err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on traversal list, got %v %v", resp, err)
+	}
+
+	// Mkdir
+	mkBody, _ := json.Marshal(map[string]string{"path": "", "name": "Rock"})
+	if resp, err := http.Post(base+"/api/sd/mkdir?t="+tok, "application/json", bytes.NewReader(mkBody)); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("mkdir failed: %v %v", resp, err)
+	}
+
+	// Multipart upload into Rock/
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, _ := mw.CreateFormFile("files", "sample.mp3")
+	_, _ = io.WriteString(fw, "fakemp3bytes")
+	fwBad, _ := mw.CreateFormFile("files", "malware.exe")
+	_, _ = io.WriteString(fwBad, "nope")
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, base+"/api/sd/upload?t="+tok+"&path=Rock", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload failed: %v %v", resp, err)
+	}
+	if _, err := os.Stat(filepath.Join(musicDir, "Rock", "sample.mp3")); err != nil {
+		t.Fatalf("expected uploaded sample.mp3 on disk: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(musicDir, "Rock", "malware.exe")); !os.IsNotExist(err) {
+		t.Fatal("unsupported .exe must be rejected")
+	}
+
+	// Rename
+	rnBody, _ := json.Marshal(map[string]string{"path": "Rock/sample.mp3", "new_name": "renamed.mp3"})
+	if resp, err := http.Post(base+"/api/sd/rename?t="+tok, "application/json", bytes.NewReader(rnBody)); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename failed: %v %v", resp, err)
+	}
+	if _, err := os.Stat(filepath.Join(musicDir, "Rock", "renamed.mp3")); err != nil {
+		t.Fatalf("expected renamed.mp3 on disk: %v", err)
+	}
+
+	// Delete root rejected
+	delRoot, _ := json.Marshal(map[string]string{"path": ""})
+	if resp, err := http.Post(base+"/api/sd/delete?t="+tok, "application/json", bytes.NewReader(delRoot)); err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting root, got %v %v", resp, err)
+	}
+
+	// Delete file
+	delBody, _ := json.Marshal(map[string]string{"path": "Rock/renamed.mp3"})
+	if resp, err := http.Post(base+"/api/sd/delete?t="+tok, "application/json", bytes.NewReader(delBody)); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete failed: %v %v", resp, err)
+	}
+	if _, err := os.Stat(filepath.Join(musicDir, "Rock", "renamed.mp3")); !os.IsNotExist(err) {
+		t.Fatal("expected deleted file removed")
+	}
+	if rescans < 3 {
+		t.Fatalf("expected rescan triggered on upload/rename/delete, got %d", rescans)
 	}
 }

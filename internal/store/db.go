@@ -969,6 +969,15 @@ func (s *Store) DeleteLocalTrack(uri string) (string, error) {
 	return lt.FilePath, nil
 }
 
+// DeleteSDTrack removes a deleted SD card track entry from both local_tracks and tracks tables.
+func (s *Store) DeleteSDTrack(uri string) error {
+	if _, err := s.db.Exec(`DELETE FROM local_tracks WHERE uri = ? AND source = 'sd_local'`, uri); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`DELETE FROM tracks WHERE uri = ? AND provider = 'sd_local'`, uri)
+	return err
+}
+
 func (s *Store) ListLocalTracksBySource(source string) ([]LocalTrack, error) {
 	rows, err := s.db.Query(`
 SELECT uri, file_path, codec, bitrate_kbps, sample_rate, channels, size_bytes, source, pinned, cached_at, last_played_at

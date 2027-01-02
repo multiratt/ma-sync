@@ -28,6 +28,17 @@ type wsResp struct {
 	err    error
 }
 
+// RPCError represents a structured error returned by the Music Assistant server over /ws.
+// Callers should not fall back to HTTP when the server already processed and rejected the RPC.
+type RPCError struct {
+	Code    int
+	Details string
+}
+
+func (e *RPCError) Error() string {
+	return fmt.Sprintf("ma error %d: %s", e.Code, e.Details)
+}
+
 // WSClient maintains an authenticated Music Assistant /ws connection with RPC multiplexing
 // (including partial chunked array responses) and asynchronous event dispatch.
 type WSClient struct {
@@ -206,6 +217,7 @@ func (w *WSClient) readLoop(conn *websocket.Conn) {
 	defer func() {
 		_ = conn.Close()
 		w.mu.Lock()
+		wasClosed := w.closed
 		if w.conn == conn {
 			w.conn = nil
 			w.connected = false
@@ -215,7 +227,7 @@ func (w *WSClient) readLoop(conn *websocket.Conn) {
 			delete(w.pending, id)
 		}
 		w.mu.Unlock()
-		if readErr != nil {
+		if !wasClosed && readErr != nil {
 			logging.Warn("WS", "disconnected: %v", readErr)
 		}
 	}()
@@ -267,7 +279,7 @@ func (w *WSClient) readLoop(conn *websocket.Conn) {
 				delete(w.pending, idStr)
 				w.mu.Unlock()
 				logging.Error("WS", "rpc id=%s error %d: %s", idStr, msg.ErrorCode, msg.Details)
-				p.ch <- wsResp{err: fmt.Errorf("ma error %d: %s", msg.ErrorCode, msg.Details)}
+				p.ch <- wsResp{err: &RPCError{Code: msg.ErrorCode, Details: msg.Details}}
 				continue
 			}
 			if msg.Partial {

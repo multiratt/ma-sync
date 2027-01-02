@@ -139,3 +139,88 @@ func TestUnpinTrackRemovesOfflineCacheFile(t *testing.T) {
 		t.Fatalf("expected pin_queue cleared on unpin, got %+v", pq)
 	}
 }
+
+func TestScanLocalMusicPrunesDeletedFiles(t *testing.T) {
+	dir := t.TempDir()
+	musicDir := filepath.Join(dir, "music")
+	_ = os.MkdirAll(musicDir, 0o755)
+	f1 := filepath.Join(musicDir, "Keep - Song1.mp3")
+	f2 := filepath.Join(musicDir, "Delete - Song2.flac")
+	_ = os.WriteFile(f1, []byte("mp3"), 0o644)
+	_ = os.WriteFile(f2, []byte("flac"), 0o644)
+
+	st, err := store.Open(filepath.Join(dir, "ma.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	n, err := ScanLocalMusic(st, musicDir)
+	if err != nil || n != 2 {
+		t.Fatalf("initial scan got n=%d err=%v", n, err)
+	}
+	_ = os.Remove(f2)
+	n2, err := ScanLocalMusic(st, musicDir)
+	if err != nil || n2 != 1 {
+		t.Fatalf("rescan after delete got n=%d err=%v", n2, err)
+	}
+	list, _ := st.ListTracks("", false, true, "sd_local", 50, 0)
+	if len(list) != 1 || list[0].Name != "Song1" {
+		t.Fatalf("expected pruned sd_local list with only Song1, got %+v", list)
+	}
+}
+
+func TestFastVsFullSyncCatalog(t *testing.T) {
+	dir := t.TempDir()
+	counts := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Command string `json:"command"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		counts[req.Command]++
+		switch req.Command {
+		case "music/playlists/library_items":
+			_ = json.NewEncoder(w).Encode([]ma.PlaylistItem{{ItemID: "p1", Provider: "library", Name: "PL1", URI: "library://playlist/p1"}})
+		case "music/playlists/playlist_tracks":
+			_ = json.NewEncoder(w).Encode([]ma.TrackItem{{ItemID: "t1", Provider: "library", Name: "T1", URI: "library://track/t1", Duration: 100}})
+		case "music/albums/library_items":
+			_ = json.NewEncoder(w).Encode([]ma.AlbumItem{{ItemID: "a1", Provider: "library", Name: "A1", URI: "library://album/a1"}})
+		case "music/artists/library_items":
+			_ = json.NewEncoder(w).Encode([]ma.ArtistItem{{ItemID: "ar1", Provider: "library", Name: "AR1", URI: "library://artist/ar1"}})
+		case "music/tracks/library_items":
+			_ = json.NewEncoder(w).Encode([]ma.TrackItem{{ItemID: "t1", Provider: "library", Name: "T1", URI: "library://track/t1", Duration: 100}})
+		default:
+			_ = json.NewEncoder(w).Encode([]any{})
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Default(dir)
+	cfg.ServerURL = srv.URL
+	cfg.Token = "tok"
+	cfg.SyncMode = "fast"
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	mgr := NewManager(cfg, st, ma.NewClient(srv.URL, "tok", false))
+
+	// First sync on empty DB promotes automatically to full sync.
+	if err := mgr.SyncCatalog(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if counts["music/albums/library_items"] != 1 || counts["music/artists/library_items"] != 1 {
+		t.Fatalf("expected full sync on empty DB, counts=%+v", counts)
+	}
+
+	// Second sync in fast mode skips albums, artists, and already-populated playlist tracks.
+	counts = map[string]int{}
+	if err := mgr.SyncCatalog(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if counts["music/albums/library_items"] != 0 || counts["music/artists/library_items"] != 0 || counts["music/playlists/playlist_tracks"] != 0 {
+		t.Fatalf("expected fast sync to skip albums/artists/populated playlist tracks, counts=%+v", counts)
+	}
+}

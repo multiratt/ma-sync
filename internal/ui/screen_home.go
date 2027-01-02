@@ -25,7 +25,12 @@ func (a *App) homeTiles() []homeTile {
 	stats, _ := a.store.GetCacheStats()
 	snap := a.engine.Snapshot()
 	npSub := "Nothing playing"
-	if snap.Track != nil {
+	a.mu.Lock()
+	activeCnt := len(a.activeSessions)
+	a.mu.Unlock()
+	if activeCnt > 1 {
+		npSub = fmt.Sprintf("%d speakers playing", activeCnt)
+	} else if snap.Track != nil {
 		npSub = snap.Track.Name
 	}
 	radioSub := "Live Streams"
@@ -37,8 +42,10 @@ func (a *App) homeTiles() []homeTile {
 		podSub = fmt.Sprintf("%d shows", pc)
 	}
 	return []homeTile{
-		{"nowplaying", "Now Playing", npSub, func() { a.pushScreen(ScreenNowPlaying) }},
+		{"nowplaying", "Now Playing", npSub, func() { a.openNowPlaying() }},
 		{"search", "Search", "OSK / Phone Thai", func() { a.openSearch() }},
+		{"recent", "Recently Played", "History", func() { a.openTracksView("Recently Played", trackSourceRecent, "") }},
+		{"favorites", "Favorites", "Starred Tracks", func() { a.openTracksView("Favorites", trackSourceFavorites, "") }},
 		{"offline", "Offline Library", fmt.Sprintf("%d cached · %d pin", stats.CacheTrackCount, stats.PinQueuedCount), func() { a.openOfflineScreen() }},
 		{"tracks", "All Tracks", fmt.Sprintf("%d songs", a.store.CountAllTracks()), func() { a.openTracksView("All Tracks", trackSourceAll, "") }},
 		{"playlists", "Playlists", "Library & Saved", func() { a.openLibrary(libPlaylists) }},
@@ -46,8 +53,6 @@ func (a *App) homeTiles() []homeTile {
 		{"artists", "Artists", "Browse Artists", func() { a.openLibrary(libArtists) }},
 		{"radio", "Radio", radioSub, func() { a.openLibrary(libRadios) }},
 		{"podcasts", "Podcasts", podSub, func() { a.openLibrary(libPodcasts) }},
-		{"favorites", "Favorites", "Starred Tracks", func() { a.openTracksView("Favorites", trackSourceFavorites, "") }},
-		{"recent", "Recently Played", "History", func() { a.openTracksView("Recently Played", trackSourceRecent, "") }},
 		{"players", "Speakers", snap.PlayerName, func() { a.openPlayers() }},
 		{"sd", "SD Card Music", fmt.Sprintf("%d local files", stats.SDLocalCount), func() { a.openTracksView("SD Card Music", trackSourceSD, "") }},
 		{"settings", "Settings", a.cfg.DeviceName, func() { a.openSettings() }},
@@ -103,7 +108,7 @@ func (a *App) handleHome(act Action) {
 			a.triggerSyncCatalog()
 			return
 		case ActionY:
-			a.pushScreen(ScreenNowPlaying)
+			a.openNowPlaying()
 			return
 		case ActionSelect:
 			a.openSettings()
@@ -145,7 +150,7 @@ func (a *App) handleHome(act Action) {
 	case ActionX:
 		a.triggerSyncCatalog()
 	case ActionY:
-		a.pushScreen(ScreenNowPlaying)
+		a.openNowPlaying()
 	case ActionSelect:
 		a.openSettings()
 	case ActionBack:

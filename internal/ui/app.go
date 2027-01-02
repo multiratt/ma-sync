@@ -106,12 +106,16 @@ type App struct {
 	lastStatusTick  time.Time
 	lastUpdateCheck time.Time
 	updateInfo      *updater.ReleaseInfo
+	updateModal     *updateModalState
 	updateChecking  bool
 	updateDL        bool
 	updateDLBytes   int64
 	updateDLTotal   int64
 	updateDLErr     string
 	relaunchBin     string
+	lastLayoutSig   string
+	activeSessions  []audio.ActiveSession
+	sessionPicker   *sessionPickerState
 	dirty           bool
 
 	// Screens state
@@ -274,6 +278,12 @@ func (a *App) companionHooks() websetup.CompanionHooks {
 				a.engine.AdjustVolume(-5)
 			}
 		},
+		SDMusicDir:  a.cfg.MusicDir,
+		OnSDChanged: func() (int, error) {
+			n, err := a.offline.ScanSDMusic()
+			a.markDirty()
+			return n, err
+		},
 	}
 }
 
@@ -308,9 +318,14 @@ func (a *App) refreshInputLayout() {
 		names = a.display.ControllerNames
 		mappings = a.display.ControllerMappings
 	}
-	a.input.SwapAB, a.input.SwapXY = ResolveFaceSwap(a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings)
-	logging.Info("UI", "input layout mode=%s device=%q controllers=%v mappings=%v swapAB=%v swapXY=%v",
-		a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, a.input.SwapAB, a.input.SwapXY)
+	swapAB, swapXY := ResolveFaceSwap(a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings)
+	a.input.SwapAB, a.input.SwapXY = swapAB, swapXY
+	sig := fmt.Sprintf("%s|%s|%v|%v|%v|%v", a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, swapAB, swapXY)
+	if sig != a.lastLayoutSig {
+		a.lastLayoutSig = sig
+		logging.Info("UI", "input layout mode=%s device=%q controllers=%v mappings=%v swapAB=%v swapXY=%v",
+			a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, a.input.SwapAB, a.input.SwapXY)
+	}
 }
 
 func (a *App) Run() error {
@@ -360,7 +375,7 @@ func (a *App) Run() error {
 	}
 	// Check for GitHub Releases update shortly after launch (non-blocking).
 	go func() {
-		time.Sleep(5 * time.Second)
+		time.Sleep(4 * time.Second)
 		if a.running {
 			a.checkForUpdateAsync(false)
 		}
@@ -378,7 +393,7 @@ func (a *App) Run() error {
 			a.lastProbe = time.Now()
 			go a.probeAndMaybeSync(false)
 		}
-		if !a.lastUpdateCheck.IsZero() && time.Since(a.lastUpdateCheck) >= 30*time.Minute && !a.updateChecking && !a.updateDL {
+		if !a.lastUpdateCheck.IsZero() && time.Since(a.lastUpdateCheck) >= 15*time.Minute && !a.updateChecking && !a.updateDL && a.updateModal == nil {
 			a.checkForUpdateAsync(false)
 		}
 		if time.Since(a.lastStatusTick) >= 1*time.Second {
@@ -472,27 +487,332 @@ func (a *App) checkForUpdateAsync(manual bool) {
 		a.mu.Unlock()
 		if err != nil {
 			logging.Warn("UPDATE", "check failed: %v", err)
-			if manual {
+			if !manual {
+				// Retry in ~60s after transient boot/DNS error instead of waiting 15m.
+				a.mu.Lock()
+				a.lastUpdateCheck = time.Now().Add(-14 * time.Minute)
+				a.mu.Unlock()
+			} else {
 				a.showToast("Update check failed: "+shortStr(err.Error(), 36), colWarn, 3*time.Second)
 			}
 			a.markDirty()
 			return
 		}
-		if info.HasUpdate && !info.Skipped {
+		if info.HasUpdate && (manual || !info.Skipped) {
 			logging.Info("UPDATE", "new release available: %s -> %s (%s)", version.AppVersion, info.LatestVersion, info.AssetName)
-			a.showToast("Update v"+info.LatestVersion+" available (Settings)", colAccent, 4*time.Second)
-			if manual && a.settings != nil {
-				a.settings.showUpdate = true
+			a.mu.Lock()
+			if a.screen != ScreenSetup {
+				a.updateModal = &updateModalState{Info: info, Cursor: 0}
 			}
+			a.mu.Unlock()
 		} else if manual {
-			if info.HasUpdate && info.Skipped && a.settings != nil {
-				a.settings.showUpdate = true
+			if info.HasUpdate && info.Skipped {
+				a.mu.Lock()
+				a.updateModal = &updateModalState{Info: info, Cursor: 0}
+				a.mu.Unlock()
 			} else {
 				a.showToast("Up to date (v"+version.AppVersion+")", colSuccess, 2500*time.Millisecond)
 			}
 		}
 		a.markDirty()
 	}()
+}
+
+type updateModalState struct {
+	Info   *updater.ReleaseInfo
+	Cursor int // 0: Download & Install, 1: Skip this version, 2: Later
+}
+
+type sessionPickerState struct {
+	Sessions []audio.ActiveSession
+	Cursor   int
+}
+
+func (a *App) handleUpdateModal(act Action) {
+	a.mu.Lock()
+	um := a.updateModal
+	dl := a.updateDL
+	a.mu.Unlock()
+	if dl || um == nil || um.Info == nil {
+		return
+	}
+	switch act {
+	case ActionUp:
+		if um.Cursor > 0 {
+			um.Cursor--
+		}
+	case ActionDown:
+		if um.Cursor < 2 {
+			um.Cursor++
+		}
+	case ActionBack:
+		a.mu.Lock()
+		a.updateModal = nil
+		a.updateDLErr = ""
+		a.mu.Unlock()
+	case ActionConfirm:
+		info := um.Info
+		switch um.Cursor {
+		case 0:
+			a.startInstallUpdate()
+		case 1:
+			a.cfg.SkippedVersion = info.LatestVersion
+			_ = a.cfg.Save()
+			a.mu.Lock()
+			a.updateModal = nil
+			a.updateDLErr = ""
+			a.mu.Unlock()
+			a.showToast("Skipped v"+info.LatestVersion, colMuted, 2*time.Second)
+		case 2:
+			a.mu.Lock()
+			a.updateModal = nil
+			a.updateDLErr = ""
+			a.mu.Unlock()
+		}
+	}
+}
+
+func (a *App) renderGlobalUpdateModal(c *gfx.Canvas) {
+	a.mu.Lock()
+	um := a.updateModal
+	info := a.updateInfo
+	if um != nil && um.Info != nil {
+		info = um.Info
+	}
+	dl := a.updateDL
+	doneB := a.updateDLBytes
+	totB := a.updateDLTotal
+	dlErr := a.updateDLErr
+	cursor := 0
+	if um != nil {
+		cursor = um.Cursor
+	}
+	a.mu.Unlock()
+	if info == nil {
+		return
+	}
+
+	opts := []string{"Download & Install", "Skip v" + info.LatestVersion, "Later"}
+	c.FillRect(0, 0, c.W, c.H, colOverlay)
+	mw := minInt(500, c.W-36)
+	mh := 162 + len(opts)*34 + 14
+	if dl {
+		mh = 186
+	}
+	mx := (c.W - mw) / 2
+	my := (c.H - mh) / 2
+	c.FillRoundRect(mx, my, mw, mh, 12, colPanel)
+	c.StrokeRoundRect(mx, my, mw, mh, 12, colAccent)
+	c.DrawTextClipped(mx+20, my+30, mw-40, fmt.Sprintf("Update Available: v%s -> v%s", info.CurrentVersion, info.LatestVersion), 15.5, true, colAccent)
+	c.DrawTextClipped(mx+20, my+49, mw-40, fmt.Sprintf("%s (%s)", info.AssetName, formatBytes(info.AssetSize)), 10.5, false, colMuted)
+
+	ny := my + 70
+	if len(info.ShortNotes) > 0 {
+		for i := 0; i < len(info.ShortNotes) && i < 4; i++ {
+			c.DrawTextClipped(mx+22, ny, mw-44, "• "+info.ShortNotes[i], 11, false, colText)
+			ny += 18
+		}
+	} else {
+		c.DrawTextClipped(mx+22, ny, mw-44, "New release ready to download and install.", 11, false, colText)
+	}
+
+	if dl {
+		pct := 0.0
+		if totB > 0 {
+			pct = float64(doneB) / float64(totB)
+		}
+		c.DrawTextClipped(mx+20, my+mh-44, mw-40, fmt.Sprintf("Downloading v%s... %s / %s (%.0f%%)", info.LatestVersion, formatBytes(doneB), formatBytes(totB), pct*100), 11.5, true, colAccent)
+		c.DrawProgressBar(mx+20, my+mh-28, mw-40, 14, pct, colCard, colAccent)
+		return
+	}
+	if dlErr != "" {
+		c.DrawTextClipped(mx+20, my+138, mw-40, "Error: "+dlErr, 10.5, true, colDanger)
+	}
+	baseY := my + 150
+	for i, opt := range opts {
+		oy := baseY + i*34
+		bg := colCard
+		fg := colText
+		if i == cursor {
+			bg = colCardSel
+			fg = colAccent
+		}
+		c.FillRoundRect(mx+16, oy, mw-32, 28, 6, bg)
+		if i == cursor {
+			c.StrokeRoundRect(mx+16, oy, mw-32, 28, 6, colAccent)
+		}
+		c.DrawTextClipped(mx+28, oy+19, mw-56, opt, 12, i == cursor, fg)
+	}
+}
+
+func (a *App) buildActiveSessions(ctx context.Context) []audio.ActiveSession {
+	if !a.offline.IsOnline() {
+		return nil
+	}
+	players, err := a.maClient.ListPlayers(ctx)
+	if err != nil {
+		return nil
+	}
+	queues, err := a.maClient.ListQueues(ctx)
+	if err != nil {
+		return nil
+	}
+	pmap := make(map[string]ma.PlayerState, len(players))
+	for _, p := range players {
+		pmap[p.PlayerID] = p
+	}
+	var out []audio.ActiveSession
+	for _, q := range queues {
+		if !strings.EqualFold(q.State, "playing") || q.CurrentItem == nil {
+			continue
+		}
+		p, ok := pmap[q.QueueID]
+		if ok && a.engine.IsStaleSelfDuplicate(p) {
+			continue
+		}
+		isSelf := ok && a.engine.IsThisDevicePlayer(p)
+		var tr store.Track
+		durS := int(q.CurrentItem.Duration + 0.5)
+		if q.CurrentItem.MediaItem != nil {
+			tr = a.offline.TrackFromMA(*q.CurrentItem.MediaItem)
+			if durS == 0 {
+				durS = tr.DurationS
+			}
+		} else {
+			name, artist := ma.CleanTrackDisplay(q.CurrentItem.Name, "", nil)
+			imgURL := ma.BestImageURL(a.cfg.ServerURL, q.CurrentItem.Image, ma.MediaMetadata{})
+			tr = store.Track{
+				URI:       q.CurrentItem.URI,
+				Name:      name,
+				Artist:    artist,
+				DurationS: durS,
+				ImageURL:  imgURL,
+			}
+		}
+		if tr.Name == "" {
+			continue
+		}
+		pName := q.DisplayName
+		vol, muted := a.engine.Snapshot().Volume, a.engine.Snapshot().Muted
+		if ok {
+			pName = p.Label()
+			vol = p.VolumeLevel
+			muted = p.VolumeMuted
+		}
+		if isSelf {
+			pName = "This Device"
+		}
+		out = append(out, audio.ActiveSession{
+			QueueID:      q.QueueID,
+			PlayerID:     q.QueueID,
+			PlayerName:   pName,
+			IsThisDevice: isSelf,
+			State:        "playing",
+			Track:        tr,
+			ElapsedS:     int(q.ElapsedTime),
+			DurationS:    durS,
+			Volume:       vol,
+			Muted:        muted,
+			Shuffle:      q.Shuffle,
+			RepeatMode:   q.RepeatMode,
+		})
+	}
+	return out
+}
+
+func (a *App) detectActiveSessions(ctx context.Context, autoAttach bool) {
+	sessions := a.buildActiveSessions(ctx)
+	a.mu.Lock()
+	a.activeSessions = sessions
+	a.mu.Unlock()
+	if autoAttach && len(sessions) == 1 && a.engine.Snapshot().Track == nil {
+		logging.Info("PLAY", "auto-attached active MA session on %q: %s", sessions[0].PlayerName, sessions[0].Track.Name)
+		a.engine.AttachSession(sessions[0])
+	}
+	a.markDirty()
+}
+
+func (a *App) openNowPlaying() {
+	a.mu.Lock()
+	sessions := append([]audio.ActiveSession(nil), a.activeSessions...)
+	a.mu.Unlock()
+	if len(sessions) > 1 {
+		a.mu.Lock()
+		a.sessionPicker = &sessionPickerState{Sessions: sessions, Cursor: 0}
+		a.dirty = true
+		a.mu.Unlock()
+		return
+	}
+	if len(sessions) == 1 && a.engine.Snapshot().Track == nil {
+		a.engine.AttachSession(sessions[0])
+	}
+	a.pushScreen(ScreenNowPlaying)
+}
+
+func (a *App) handleSessionPicker(act Action) {
+	a.mu.Lock()
+	sp := a.sessionPicker
+	a.mu.Unlock()
+	if sp == nil {
+		return
+	}
+	switch act {
+	case ActionBack:
+		a.mu.Lock()
+		a.sessionPicker = nil
+		a.mu.Unlock()
+	case ActionUp:
+		if sp.Cursor > 0 {
+			sp.Cursor--
+		} else {
+			sp.Cursor = len(sp.Sessions) - 1
+		}
+	case ActionDown:
+		sp.Cursor = (sp.Cursor + 1) % len(sp.Sessions)
+	case ActionConfirm:
+		sess := sp.Sessions[sp.Cursor]
+		a.mu.Lock()
+		a.sessionPicker = nil
+		a.mu.Unlock()
+		a.engine.AttachSession(sess)
+		a.pushScreen(ScreenNowPlaying)
+	}
+}
+
+func (a *App) renderSessionPicker(c *gfx.Canvas) {
+	a.mu.Lock()
+	sp := a.sessionPicker
+	a.mu.Unlock()
+	if sp == nil {
+		return
+	}
+	c.FillRect(0, 0, c.W, c.H, colOverlay)
+	mw := minInt(520, c.W-36)
+	rowH := 44
+	mh := minInt(c.H-60, 86+len(sp.Sessions)*rowH)
+	mx := (c.W - mw) / 2
+	my := (c.H - mh) / 2
+	c.FillRoundRect(mx, my, mw, mh, 12, colPanel)
+	c.StrokeRoundRect(mx, my, mw, mh, 12, colAccent)
+	c.DrawTextClipped(mx+20, my+30, mw-40, fmt.Sprintf("Multiple Speakers Playing (%d)", len(sp.Sessions)), 15.5, true, colAccent)
+	c.DrawTextClipped(mx+20, my+48, mw-40, "Choose which speaker to open in Now Playing:", 11, false, colMuted)
+	for i, s := range sp.Sessions {
+		ry := my + 64 + i*rowH
+		if ry+rowH > my+mh-12 {
+			break
+		}
+		bg := colCard
+		if i == sp.Cursor {
+			bg = colCardSel
+		}
+		c.FillRoundRect(mx+16, ry, mw-32, rowH-6, 7, bg)
+		if i == sp.Cursor {
+			c.StrokeRoundRect(mx+16, ry, mw-32, rowH-6, 7, colAccent)
+		}
+		c.DrawTextClipped(mx+28, ry+17, mw-120, s.PlayerName, 12.5, true, colText)
+		c.DrawTextClipped(mx+28, ry+32, mw-70, s.Track.Name, 10.5, false, colAccent)
+		c.DrawPill(mx+mw-84, ry+10, "PLAYING", colSuccess, colText, 9.5)
+	}
 }
 
 func (a *App) startInstallUpdate() {
@@ -542,8 +862,11 @@ func (a *App) startInstallUpdate() {
 			return
 		}
 		logging.Info("UPDATE", "installed v%s -> %s", info.LatestVersion, binPath)
+		a.cfg.SkippedVersion = ""
+		_ = a.cfg.Save()
 		a.mu.Lock()
 		a.updateDL = false
+		a.updateModal = nil
 		a.relaunchBin = binPath
 		a.mu.Unlock()
 		a.running = false
@@ -573,11 +896,12 @@ func (a *App) probeAndMaybeSync(startup bool) {
 	if !online {
 		return
 	}
-	// Always flush queued offline actions on reconnect.
+	// Always flush queued offline actions on reconnect and refresh active MA sessions.
 	if transitioned || startup {
 		if f, _ := a.offline.FlushPendingOps(ctx); f > 0 {
 			a.showToast(fmt.Sprintf("Synced %d offline action(s)", f), colSuccess, 2*time.Second)
 		}
+		go a.detectActiveSessions(ctx, startup)
 	}
 	if startup && a.cfg.AutoSyncOnStartup {
 		a.runTask("Syncing Library", "Fetching Music Assistant catalog...", func(say func(string)) {
@@ -792,6 +1116,18 @@ func (a *App) handleAction(act Action) {
 	if a.isBusy() {
 		return
 	}
+	a.mu.Lock()
+	hasUpdModal := a.updateModal != nil || a.updateDL
+	hasSessPicker := a.sessionPicker != nil
+	a.mu.Unlock()
+	if hasUpdModal {
+		a.handleUpdateModal(act)
+		return
+	}
+	if hasSessPicker {
+		a.handleSessionPicker(act)
+		return
+	}
 	if a.osk != nil {
 		a.osk.Handle(act)
 		return
@@ -965,6 +1301,16 @@ func (a *App) render() {
 
 	if a.osk != nil {
 		a.osk.Render(c)
+	}
+	a.mu.Lock()
+	showSessPicker := a.sessionPicker != nil
+	showUpdModal := a.updateModal != nil || a.updateDL
+	a.mu.Unlock()
+	if showSessPicker {
+		a.renderSessionPicker(c)
+	}
+	if showUpdModal {
+		a.renderGlobalUpdateModal(c)
 	}
 
 	a.mu.Lock()

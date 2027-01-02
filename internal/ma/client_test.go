@@ -301,3 +301,76 @@ func TestRadiosAndPodcastsAPI(t *testing.T) {
 		t.Fatalf("GetPodcastEpisodes failed: %+v err=%v", eps, err)
 	}
 }
+
+func TestWSRPCErrorDoesNotFallbackToHTTP(t *testing.T) {
+	httpCalls := 0
+	upgrader := websocket.Upgrader{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" {
+			httpCalls++
+			http.Error(w, "should not fallback", http.StatusInternalServerError)
+			return
+		}
+		if r.URL.Path == "/ws" {
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			_ = conn.WriteJSON(map[string]any{"server_version": "2.11.0"})
+			var auth map[string]any
+			_ = conn.ReadJSON(&auth)
+			_ = conn.WriteJSON(map[string]any{"message_id": auth["message_id"], "result": map[string]any{"authenticated": true}})
+			var req map[string]any
+			if err := conn.ReadJSON(&req); err != nil {
+				return
+			}
+			_ = conn.WriteJSON(map[string]any{
+				"message_id": req["message_id"],
+				"error_code": 10,
+				"details":    "The player is not available.",
+			})
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "tok", false)
+	ws := NewWSClient(srv.URL, "tok", false, nil)
+	if err := ws.Connect(context.Background()); err != nil {
+		t.Fatalf("ws connect: %v", err)
+	}
+	defer ws.Close()
+	cli.AttachWS(ws)
+
+	err := cli.QueuePlay(context.Background(), "missing-player")
+	if err == nil || !strings.Contains(err.Error(), "ma error 10") {
+		t.Fatalf("expected RPCError ma error 10, got %v", err)
+	}
+	if httpCalls != 0 {
+		t.Fatalf("expected 0 HTTP fallback calls on RPCError, got %d", httpCalls)
+	}
+}
+
+func TestQueueTransferAPI(t *testing.T) {
+	var gotCmd string
+	var gotArgs map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Command string         `json:"command"`
+			Args    map[string]any `json:"args"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotCmd = req.Command
+		gotArgs = req.Args
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "tok", false)
+	if err := cli.QueueTransfer(context.Background(), "src-q", "dst-q", true); err != nil {
+		t.Fatalf("QueueTransfer failed: %v", err)
+	}
+	if gotCmd != "player_queues/transfer" || gotArgs["source_queue_id"] != "src-q" || gotArgs["target_queue_id"] != "dst-q" || gotArgs["auto_play"] != true {
+		t.Fatalf("unexpected transfer payload: cmd=%q args=%+v", gotCmd, gotArgs)
+	}
+}

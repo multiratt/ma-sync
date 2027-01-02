@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -232,6 +233,10 @@ func (c *Client) Call(ctx context.Context, command string, args map[string]any, 
 			}
 			logging.Debug("WS", "rpc %s OK (%dms, %d bytes)", command, time.Since(start).Milliseconds(), len(raw))
 			return nil
+		}
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) {
+			return err
 		}
 		logging.Warn("API", "ws %s failed (%v), falling back to HTTP", command, err)
 	}
@@ -715,6 +720,14 @@ func (c *Client) QueuePlayIndex(ctx context.Context, queueID string, index int) 
 	return c.Call(ctx, "player_queues/play_index", map[string]any{
 		"queue_id": queueID,
 		"index":    index,
+	}, nil)
+}
+
+func (c *Client) QueueTransfer(ctx context.Context, sourceQueueID, targetQueueID string, autoPlay bool) error {
+	return c.Call(ctx, "player_queues/transfer", map[string]any{
+		"source_queue_id": sourceQueueID,
+		"target_queue_id": targetQueueID,
+		"auto_play":       autoPlay,
 	}, nil)
 }
 

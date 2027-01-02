@@ -14,6 +14,7 @@ import (
 	"ma-rocknix/internal/offline"
 	"ma-rocknix/internal/store"
 	"ma-rocknix/internal/ui/sdl2"
+	"ma-rocknix/internal/updater"
 )
 
 func TestRenderAllScreensAndThaiText(t *testing.T) {
@@ -168,6 +169,117 @@ func TestRenderAllScreensAndThaiText(t *testing.T) {
 	if app.osk != nil {
 		t.Fatal("expected OSK closed")
 	}
+}
+
+func TestV090UpdateModalHomeOrderSettingsSpeakersAndSessionPicker(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	cfg.ServerURL = "https://ma.local"
+	cfg.Token = "tok"
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cli := ma.NewClient(cfg.ServerURL, cfg.Token, false)
+	off := offline.NewManager(cfg, st, cli)
+	eng := audio.NewEngine(cfg, st, cli, off.IsOnline)
+	defer eng.Close()
+	app, err := NewApp(cfg, st, cli, off, eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.stopPhoneServer()
+
+	// 1. Home tile order: Now Playing, Search, Recently Played, Favorites
+	tiles := app.homeTiles()
+	if len(tiles) < 4 || tiles[0].title != "Now Playing" || tiles[1].title != "Search" || tiles[2].title != "Recently Played" || tiles[3].title != "Favorites" {
+		t.Fatalf("unexpected Home tile order: %+v", tiles[:minInt(5, len(tiles))])
+	}
+
+	// 2. Settings Offline & Sync tab exposes sync_mode, manual_sync, sd_manager QR modal
+	app.openSettings()
+	app.settings.tab = 1
+	items := app.settingsItems()
+	found := map[string]bool{}
+	for _, it := range items {
+		found[it.id] = true
+	}
+	for _, need := range []string{"sync_mode", "manual_sync", "sd_manager"} {
+		if !found[need] {
+			t.Fatalf("missing setting %q in Offline & Sync tab: %+v", need, items)
+		}
+	}
+	app.activateSetting("sync_mode")
+	if cfg.SyncMode != "full" {
+		t.Fatalf("expected sync_mode toggled to full, got %q", cfg.SyncMode)
+	}
+	app.activateSetting("sd_manager")
+	if !app.settings.showSDManager {
+		t.Fatal("expected sd_manager modal opened")
+	}
+	app.render()
+	app.handleSettings(ActionBack)
+
+	// 3. Global Update Modal (Download / Skip / Later)
+	app.updateModal = &updateModalState{
+		Info: &updater.ReleaseInfo{
+			CurrentVersion: "0.8.0",
+			LatestVersion:  "0.9.0",
+			AssetName:      "MA-Sync-ROCKNIX-aarch64.zip",
+			AssetSize:      6 * 1024 * 1024,
+			ShortNotes:     []string{"Auto update modal", "Fast/Full sync"},
+			HasUpdate:      true,
+		},
+	}
+	app.render()
+	app.handleAction(ActionDown) // move to Skip v0.9.0
+	app.handleAction(ActionConfirm)
+	if cfg.SkippedVersion != "0.9.0" || app.updateModal != nil {
+		t.Fatalf("expected Skip to save skipped_version=0.9.0 and close modal, got %q modal=%v", cfg.SkippedVersion, app.updateModal)
+	}
+
+	// 4. Speakers dedupe, sorting, offline/playing badges, and transfer prompt
+	entries := app.buildSpeakerEntries([]ma.PlayerState{
+		{PlayerID: "pl-stale", DisplayName: cfg.DeviceName + " (Sync)", Provider: "sendspin", Available: false, DeviceInfo: &ma.PlayerDeviceInfo{Model: "MA-Sync ROCKNIX"}},
+		{PlayerID: "spk-off", DisplayName: "Bedroom", Provider: "chromecast", Available: false},
+		{PlayerID: "spk-play", DisplayName: "Kitchen", Provider: "chromecast", Available: true, PlaybackState: "playing"},
+	}, []ma.PlayerQueue{
+		{QueueID: "spk-play", State: "playing", CurrentItem: &ma.QueueItem{Name: "Track A", Duration: 180}},
+	})
+	if len(entries) != 3 || !entries[0].IsThisDevice || entries[1].PlayerID != "spk-play" || entries[2].PlayerID != "spk-off" {
+		t.Fatalf("unexpected speaker entries after dedupe/sort: %+v", entries)
+	}
+	app.openPlayers()
+	app.players.entries = entries
+	app.render()
+	// Start a fake playing session so picking another speaker opens transfer prompt.
+	app.engine.AttachSession(audio.ActiveSession{QueueID: "spk-play", PlayerID: "spk-play", PlayerName: "Kitchen", State: "playing", Track: store.Track{URI: "t:1", Name: "Song"}, DurationS: 180})
+	app.players.cursor = 0 // select This Device
+	app.handlePlayers(ActionConfirm)
+	if app.players.prompt == nil {
+		t.Fatal("expected transfer vs separate prompt when switching while playing")
+	}
+	app.render()
+	app.handlePlayers(ActionBack)
+
+	// 5. Multi-speaker active session picker when pressing Now Playing
+	app.activeSessions = []audio.ActiveSession{
+		{QueueID: "spk-1", PlayerID: "spk-1", PlayerName: "Living Room", State: "playing", Track: store.Track{Name: "Song 1"}},
+		{QueueID: "spk-2", PlayerID: "spk-2", PlayerName: "Kitchen", State: "playing", Track: store.Track{Name: "Song 2"}},
+	}
+	app.openNowPlaying()
+	if app.sessionPicker == nil {
+		t.Fatal("expected session picker when multiple speakers are playing")
+	}
+	app.render()
+	app.handleAction(ActionDown)
+	app.handleAction(ActionConfirm)
+	if app.screen != ScreenNowPlaying || app.engine.Snapshot().PlayerName != "Kitchen" {
+		t.Fatalf("expected attached Kitchen on Now Playing, got screen=%v player=%q", app.screen, app.engine.Snapshot().PlayerName)
+	}
+	app.cfg.NowPlayingStyle = "full_art"
+	app.render()
 }
 
 func TestResolveFaceSwapRG353VDualSense(t *testing.T) {

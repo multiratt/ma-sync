@@ -217,8 +217,13 @@ func (m *Manager) PodcastEpisodeTrackFromMA(ep ma.PodcastEpisodeItem, podcastNam
 	}
 }
 
-// SyncCatalog refreshes playlists (+ tracks), albums, artists, and all library tracks from MA (paginated).
+// SyncCatalog refreshes the catalog from MA using the configured SyncMode ("fast" or "full").
 func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) error {
+	return m.SyncCatalogWithMode(ctx, m.cfg.SyncMode, progress)
+}
+
+// SyncCatalogWithMode refreshes Music Assistant catalog items in either "fast" (diff) or "full" mode.
+func (m *Manager) SyncCatalogWithMode(ctx context.Context, mode string, progress func(msg string)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -227,6 +232,12 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 	}
 	defer m.syncing.Store(false)
 
+	full := mode == "full" || m.store.CountAllTracks() == 0
+	effectiveMode := "fast"
+	if full {
+		effectiveMode = "full"
+	}
+
 	say := func(s string) {
 		if progress != nil {
 			progress(s)
@@ -234,7 +245,7 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 	}
 	start := time.Now()
 	warnCnt := 0
-	logging.Info("SYNC", "starting catalog sync from %s", m.cfg.ServerURL)
+	logging.Info("SYNC", "starting catalog sync (mode=%s) from %s", effectiveMode, m.cfg.ServerURL)
 
 	say("Syncing playlists...")
 	pls, err := m.maClient.ListPlaylists(ctx, 200, 0, "", nil)
@@ -254,6 +265,11 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 			return ctx.Err()
 		}
 		if i < 50 {
+			if !full {
+				if existing, lerr := m.store.ListCollectionTracks(p.URI); lerr == nil && len(existing) > 0 {
+					continue
+				}
+			}
 			pts, perr := m.maClient.GetPlaylistTracks(ctx, p.ItemID, p.Provider)
 			if perr != nil {
 				warnCnt++
@@ -269,61 +285,64 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 		}
 	}
 
-	say("Syncing albums...")
 	var allAlbs []ma.AlbumItem
-	const albPage = 300
-	for offset := 0; offset < 3000; offset += albPage {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		batch, aerr := m.maClient.ListAlbums(ctx, albPage, offset, "", nil)
-		if aerr != nil {
-			if offset == 0 {
-				logging.Error("SYNC", "ListAlbums failed: %v", aerr)
-				_ = m.store.AddSyncHistory("catalog", "Albums failed: "+aerr.Error(), false)
-				return aerr
-			}
-			warnCnt++
-			logging.Warn("SYNC", "ListAlbums offset=%d failed: %v", offset, aerr)
-			break
-		}
-		allAlbs = append(allAlbs, batch...)
-		if len(batch) < albPage {
-			break
-		}
-	}
-	storeAlbs := make([]store.Album, 0, len(allAlbs))
-	for _, a := range allAlbs {
-		storeAlbs = append(storeAlbs, m.AlbumFromMA(a))
-	}
-	_ = m.store.UpsertAlbums(storeAlbs)
-	logging.Info("SYNC", "albums fetched=%d", len(allAlbs))
-
-	say("Syncing artists...")
 	var allArts []ma.ArtistItem
-	const artPage = 300
-	for offset := 0; offset < 3000; offset += artPage {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	if full {
+		say("Syncing albums...")
+		const albPage = 300
+		for offset := 0; offset < 3000; offset += albPage {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			batch, aerr := m.maClient.ListAlbums(ctx, albPage, offset, "", nil)
+			if aerr != nil {
+				if offset == 0 {
+					logging.Error("SYNC", "ListAlbums failed: %v", aerr)
+					_ = m.store.AddSyncHistory("catalog", "Albums failed: "+aerr.Error(), false)
+					return aerr
+				}
+				warnCnt++
+				logging.Warn("SYNC", "ListAlbums offset=%d failed: %v", offset, aerr)
+				break
+			}
+			allAlbs = append(allAlbs, batch...)
+			if len(batch) < albPage {
+				break
+			}
 		}
-		batch, rerr := m.maClient.ListArtists(ctx, artPage, offset, "", nil)
-		if rerr != nil {
-			warnCnt++
-			logging.Warn("SYNC", "ListArtists offset=%d failed: %v", offset, rerr)
-			break
+		storeAlbs := make([]store.Album, 0, len(allAlbs))
+		for _, a := range allAlbs {
+			storeAlbs = append(storeAlbs, m.AlbumFromMA(a))
 		}
-		allArts = append(allArts, batch...)
-		if len(batch) < artPage {
-			break
-		}
-	}
-	storeArts := make([]store.Artist, 0, len(allArts))
-	for _, a := range allArts {
-		storeArts = append(storeArts, m.ArtistFromMA(a))
-	}
-	_ = m.store.UpsertArtists(storeArts)
-	logging.Info("SYNC", "artists fetched=%d", len(allArts))
+		_ = m.store.UpsertAlbums(storeAlbs)
+		logging.Info("SYNC", "albums fetched=%d", len(allAlbs))
 
+		say("Syncing artists...")
+		const artPage = 300
+		for offset := 0; offset < 3000; offset += artPage {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			batch, rerr := m.maClient.ListArtists(ctx, artPage, offset, "", nil)
+			if rerr != nil {
+				warnCnt++
+				logging.Warn("SYNC", "ListArtists offset=%d failed: %v", offset, rerr)
+				break
+			}
+			allArts = append(allArts, batch...)
+			if len(batch) < artPage {
+				break
+			}
+		}
+		storeArts := make([]store.Artist, 0, len(allArts))
+		for _, a := range allArts {
+			storeArts = append(storeArts, m.ArtistFromMA(a))
+		}
+		_ = m.store.UpsertArtists(storeArts)
+		logging.Info("SYNC", "artists fetched=%d", len(allArts))
+	}
+
+	radioCount := 0
 	say("Syncing radio stations...")
 	if radios, rerr := m.maClient.ListRadios(ctx, 200, 0); rerr != nil {
 		warnCnt++
@@ -334,9 +353,11 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 			list = append(list, m.RadioFromMA(r))
 		}
 		_ = m.store.UpsertRadios(list)
-		logging.Info("SYNC", "radios fetched=%d", len(radios))
+		radioCount = len(radios)
+		logging.Info("SYNC", "radios fetched=%d", radioCount)
 	}
 
+	podCount := 0
 	say("Syncing podcasts...")
 	if pods, perr := m.maClient.ListPodcasts(ctx, 200, 0); perr != nil {
 		warnCnt++
@@ -347,7 +368,8 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 			list = append(list, m.PodcastFromMA(p))
 		}
 		_ = m.store.UpsertPodcasts(list)
-		logging.Info("SYNC", "podcasts fetched=%d", len(pods))
+		podCount = len(pods)
+		logging.Info("SYNC", "podcasts fetched=%d", podCount)
 	}
 
 	say("Syncing favorite tracks...")
@@ -364,28 +386,44 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 		logging.Info("SYNC", "favorite tracks fetched=%d", len(favTracks))
 	}
 
-	const trPage = 500
 	totalTracks := 0
-	for offset := 0; offset < 5000; offset += trPage {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	if full {
+		const trPage = 500
+		for offset := 0; offset < 5000; offset += trPage {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			say(fmt.Sprintf("Syncing library tracks (%d+)...", offset))
+			libTracks, terr := m.maClient.ListTracks(ctx, trPage, offset, "", nil)
+			if terr != nil {
+				warnCnt++
+				logging.Error("SYNC", "ListTracks offset=%d failed: %v", offset, terr)
+				break
+			}
+			list := make([]store.Track, 0, len(libTracks))
+			for _, t := range libTracks {
+				list = append(list, m.TrackFromMA(t))
+			}
+			_ = m.store.UpsertTracks(list)
+			totalTracks += len(libTracks)
+			logging.Info("SYNC", "tracks batch offset=%d count=%d (total=%d)", offset, len(libTracks), totalTracks)
+			if len(libTracks) < trPage {
+				break
+			}
 		}
-		say(fmt.Sprintf("Syncing library tracks (%d+)...", offset))
-		libTracks, terr := m.maClient.ListTracks(ctx, trPage, offset, "", nil)
-		if terr != nil {
+	} else {
+		say("Fast syncing recent library tracks...")
+		if libTracks, terr := m.maClient.ListTracks(ctx, 200, 0, "", nil); terr != nil {
 			warnCnt++
-			logging.Error("SYNC", "ListTracks offset=%d failed: %v", offset, terr)
-			break
-		}
-		list := make([]store.Track, 0, len(libTracks))
-		for _, t := range libTracks {
-			list = append(list, m.TrackFromMA(t))
-		}
-		_ = m.store.UpsertTracks(list)
-		totalTracks += len(libTracks)
-		logging.Info("SYNC", "tracks batch offset=%d count=%d (total=%d)", offset, len(libTracks), totalTracks)
-		if len(libTracks) < trPage {
-			break
+			logging.Error("SYNC", "ListTracks(fast) failed: %v", terr)
+		} else {
+			list := make([]store.Track, 0, len(libTracks))
+			for _, t := range libTracks {
+				list = append(list, m.TrackFromMA(t))
+			}
+			_ = m.store.UpsertTracks(list)
+			totalTracks = len(libTracks)
+			logging.Info("SYNC", "tracks fast fetched=%d", totalTracks)
 		}
 	}
 
@@ -402,12 +440,17 @@ func (m *Manager) SyncCatalog(ctx context.Context, progress func(msg string)) er
 		logging.Debug("SYNC", "recently played fetched=%d", len(recent))
 	}
 
-	summary := fmt.Sprintf("Synced %d tracks, %d playlists, %d albums, %d artists", totalTracks, len(pls), len(allAlbs), len(allArts))
+	if full {
+		_, _ = m.ScanSDMusic()
+	}
+
+	summary := fmt.Sprintf("Synced (%s) %d tracks, %d playlists, %d albums, %d artists, %d radios, %d podcasts",
+		effectiveMode, totalTracks, len(pls), len(allAlbs), len(allArts), radioCount, podCount)
 	if warnCnt > 0 {
 		summary += fmt.Sprintf(" (%d warn)", warnCnt)
 	}
 	logging.Info("SYNC", "%s in %dms", summary, time.Since(start).Milliseconds())
-	_ = m.store.AddSyncHistory("catalog", summary, warnCnt == 0)
+	_ = m.store.AddSyncHistory("catalog_"+effectiveMode, summary, warnCnt == 0)
 	say(summary)
 	return nil
 }

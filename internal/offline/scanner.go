@@ -36,6 +36,7 @@ func ScanLocalMusic(st *store.Store, musicDir string) (int, error) {
 
 	var tracks []store.Track
 	var locals []store.LocalTrack
+	seenURIs := map[string]bool{}
 
 	err := filepath.WalkDir(musicDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -55,6 +56,7 @@ func ScanLocalMusic(st *store.Store, musicDir string) (int, error) {
 		}
 		sum := sha1.Sum([]byte(path))
 		uri := "sd://track/" + hex.EncodeToString(sum[:8])
+		seenURIs[uri] = true
 
 		title, artist, album := parseMetadataFromPath(musicDir, path)
 		tracks = append(tracks, store.Track{
@@ -84,6 +86,14 @@ func ScanLocalMusic(st *store.Store, musicDir string) (int, error) {
 	for _, lt := range locals {
 		if err := st.UpsertLocalTrack(lt); err != nil {
 			return len(locals), err
+		}
+	}
+	// Prune deleted SD card files from SQLite.
+	if existing, lerr := st.ListLocalTracksBySource("sd_local"); lerr == nil {
+		for _, lt := range existing {
+			if !seenURIs[lt.URI] {
+				_ = st.DeleteSDTrack(lt.URI)
+			}
 		}
 	}
 	_ = st.AddSyncHistory("sd_scan", "Scanned local music directory", true)

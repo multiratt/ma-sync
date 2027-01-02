@@ -40,6 +40,8 @@ type CompanionHooks struct {
 	PinTrack    func(tr store.Track)
 	NowPlaying  func() map[string]any
 	Control     func(action string)
+	SDMusicDir  string
+	OnSDChanged func() (int, error)
 }
 
 type Server struct {
@@ -142,6 +144,13 @@ func startWithAddr(cfg *config.Config, addr string, onStatus func(string), onSav
 	mux.HandleFunc("POST /api/control", s.requireToken(s.handleControl))
 	mux.HandleFunc("GET /api/logs", s.requireToken(s.handleLogsAPI))
 	mux.HandleFunc("GET /logs", s.requireToken(s.handleLogsPage))
+	mux.HandleFunc("GET /sd", s.requireToken(s.handleSDPage))
+	mux.HandleFunc("GET /api/sd/list", s.requireToken(s.handleSDList))
+	mux.HandleFunc("POST /api/sd/mkdir", s.requireToken(s.handleSDMkdir))
+	mux.HandleFunc("POST /api/sd/upload", s.requireToken(s.handleSDUpload))
+	mux.HandleFunc("POST /api/sd/rename", s.requireToken(s.handleSDRename))
+	mux.HandleFunc("POST /api/sd/delete", s.requireToken(s.handleSDDelete))
+	mux.HandleFunc("POST /api/sd/rescan", s.requireToken(s.handleSDRescan))
 
 	s.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = s.httpSrv.Serve(ln) }()

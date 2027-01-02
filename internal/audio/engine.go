@@ -127,10 +127,12 @@ type Engine struct {
 	clearFromUS     int64
 	hasClearFrom    bool
 	userStopped     bool
-	awaitingStream  bool
-	expectingStream bool
-	autoplayOffID   string
-	seeking         bool
+	awaitingStream   bool
+	expectingStream  bool
+	autoplayOffID    string
+	repeatOffIDs     map[string]bool
+	pendingResumeSec int
+	seeking          bool
 	seekUntil       time.Time
 	lastSeekAt      time.Time
 	lastChunkAt     time.Time
@@ -166,6 +168,8 @@ type Engine struct {
 	state            PlayState
 	queue            []store.Track
 	queueIndex       int
+	playOrder        []int
+	orderPos         int
 	posS             int
 	durS             int
 	source           string
@@ -219,8 +223,10 @@ func NewEngine(cfg *config.Config, st *store.Store, maCli *ma.Client, onlineChec
 		stopCh:        make(chan struct{}),
 		volCmdCh:      make(chan volReq, 32),
 		localSeekTo:   -1,
+		repeatOffIDs:  map[string]bool{},
 		state:         StateStopped,
 		queueIndex:    -1,
+		orderPos:      -1,
 		volume:        initVol,
 		muted:         initMuted,
 		curGain:       PerceptualVolumeGain(initVol, initMuted),
@@ -1227,6 +1233,9 @@ func (e *Engine) haltCurrentPlaybackLocked(abortTee bool) (prevSource string, ne
 
 func (e *Engine) stopCloudQueueAsync() {
 	qid := e.currentCloudQueueID()
+	if qid == "" {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1247,6 +1256,7 @@ func (e *Engine) PlayQueue(tracks []store.Track, startIndex int) {
 	e.queue = make([]store.Track, len(tracks))
 	copy(e.queue, tracks)
 	e.queueIndex = startIndex
+	e.rebuildPlayOrderLocked(true)
 	e.lastErr = ""
 	e.mu.Unlock()
 	e.startCurrentTrack()
@@ -1254,12 +1264,24 @@ func (e *Engine) PlayQueue(tracks []store.Track, startIndex int) {
 
 func (e *Engine) AppendToQueue(tracks ...store.Track) {
 	e.mu.Lock()
+	base := len(e.queue)
 	e.queue = append(e.queue, tracks...)
+	if len(e.playOrder) == base {
+		for i := range tracks {
+			e.playOrder = append(e.playOrder, base+i)
+		}
+	} else {
+		e.rebuildPlayOrderLocked(true)
+	}
 	e.mu.Unlock()
 	e.notify()
 }
 
 func (e *Engine) startCurrentTrack() {
+	e.startCurrentTrackAt(0)
+}
+
+func (e *Engine) startCurrentTrackAt(resumeSec int) {
 	prevSrc, gen := e.haltCurrentPlaybackLocked(true)
 	e.mu.Lock()
 	if e.queueIndex < 0 || e.queueIndex >= len(e.queue) {
@@ -1271,11 +1293,15 @@ func (e *Engine) startCurrentTrack() {
 	tr := e.queue[e.queueIndex]
 	activePlayer := e.activePlayer
 	e.state = StateLoading
-	e.posS = 0
-	e.lastShownPosS = 0
-	e.seekBasePosS = 0
+	e.posS = resumeSec
+	e.lastShownPosS = resumeSec
+	e.seekBasePosS = resumeSec
 	e.playedBytes = 0
 	e.localSeekTo = -1
+	e.pendingResumeSec = 0
+	if resumeSec > 2 && tr.DurationS > 0 {
+		e.pendingResumeSec = resumeSec
+	}
 	e.durS = tr.DurationS
 	e.lastErr = ""
 	e.mu.Unlock()
@@ -1323,10 +1349,16 @@ func (e *Engine) startLocalFile(tr store.Track, lt *store.LocalTrack, gen uint64
 	e.codec = lt.Codec
 	e.state = StatePlaying
 	e.awaitingStream = false
-	e.posS = 0
+	resumeSeek := e.pendingResumeSec
+	e.pendingResumeSec = 0
+	e.posS = resumeSeek
 	e.seekBasePosS = 0
 	e.playedBytes = 0
-	e.localSeekTo = -1
+	if resumeSeek > 2 {
+		e.localSeekTo = resumeSeek
+	} else {
+		e.localSeekTo = -1
+	}
 	sink := e.sink
 	e.mu.Unlock()
 	if sink != nil {
@@ -1537,10 +1569,184 @@ func (e *Engine) currentCloudQueueID() string {
 	if e.activePlayer != "" {
 		return e.activePlayer
 	}
-	if e.resolvedPlayerID != "" {
-		return e.resolvedPlayerID
+	return e.resolvedPlayerID
+}
+
+// ResolvedPlayerID returns the resolved Music Assistant Sendspin player_id for this device (or "").
+func (e *Engine) ResolvedPlayerID() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.resolvedPlayerID
+}
+
+// IsThisDevicePlayer reports whether p represents this handheld's own Sendspin player in MA.
+func (e *Engine) IsThisDevicePlayer(p ma.PlayerState) bool {
+	e.mu.Lock()
+	resolved := e.resolvedPlayerID
+	cid := e.cfg.ClientID
+	e.mu.Unlock()
+	if resolved != "" && p.PlayerID == resolved {
+		return true
 	}
-	return e.cfg.ClientID
+	if cid != "" {
+		if p.PlayerID == cid {
+			return true
+		}
+		if p.DeviceInfo != nil && p.DeviceInfo.Identifiers != nil && p.DeviceInfo.Identifiers["uuid"] == cid {
+			return true
+		}
+		for _, pr := range p.Protocols {
+			if pr.ProtocolID == cid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsStaleSelfDuplicate identifies orphaned offline MA-Sync Sendspin registrations left behind
+// by earlier installs/resets of the same handheld name.
+func (e *Engine) IsStaleSelfDuplicate(p ma.PlayerState) bool {
+	if p.Available || !strings.EqualFold(p.Provider, "sendspin") {
+		return false
+	}
+	if e.IsThisDevicePlayer(p) {
+		return false
+	}
+	if p.DeviceInfo == nil || !strings.HasPrefix(p.DeviceInfo.Model, "MA-Sync") {
+		return false
+	}
+	dev := strings.ToLower(strings.TrimSpace(e.cfg.DeviceName))
+	if dev == "" {
+		return false
+	}
+	lbl := strings.ToLower(strings.TrimSpace(p.Label()))
+	return lbl == dev || strings.HasPrefix(lbl, dev+" (")
+}
+
+// ActiveSession describes a live Music Assistant player queue session.
+type ActiveSession struct {
+	QueueID      string
+	PlayerID     string
+	PlayerName   string
+	IsThisDevice bool
+	State        string // "playing" | "paused"
+	Track        store.Track
+	ElapsedS     int
+	DurationS    int
+	Volume       int
+	Muted        bool
+	Shuffle      bool
+	RepeatMode   string
+}
+
+// AttachSession mirrors an already-playing Music Assistant queue onto Now Playing without stopping it.
+func (e *Engine) AttachSession(sess ActiveSession) {
+	e.haltCurrentPlaybackLocked(true)
+	e.mu.Lock()
+	if sess.IsThisDevice {
+		e.activePlayer = ""
+		e.playerName = "This Device"
+		e.source = "cloud"
+		e.cfg.ActivePlayerID = ""
+		e.cfg.ActivePlayerName = "This Device"
+	} else {
+		e.activePlayer = sess.PlayerID
+		name := sess.PlayerName
+		if name == "" {
+			name = sess.PlayerID
+		}
+		e.playerName = name
+		e.source = "remote"
+		e.cfg.ActivePlayerID = sess.PlayerID
+		e.cfg.ActivePlayerName = name
+		if sess.Volume >= 0 && sess.Volume <= 100 {
+			e.volume = sess.Volume
+		}
+		e.muted = sess.Muted
+	}
+	e.queue = []store.Track{sess.Track}
+	e.queueIndex = 0
+	e.rebuildPlayOrderLocked(true)
+	e.durS = sess.DurationS
+	if e.durS == 0 {
+		e.durS = sess.Track.DurationS
+	}
+	e.posS = sess.ElapsedS
+	e.lastShownPosS = sess.ElapsedS
+	e.seekBasePosS = sess.ElapsedS
+	e.wsElapsedS = float64(sess.ElapsedS)
+	e.wsUpdatedAt = time.Now()
+	e.wsState = sess.State
+	e.wsValid = true
+	if sess.State == "paused" {
+		e.state = StatePaused
+	} else {
+		e.state = StatePlaying
+	}
+	e.awaitingStream = false
+	e.expectingStream = false
+	e.userStopped = false
+	e.lastErr = ""
+	if sess.RepeatMode == "off" || sess.RepeatMode == "all" || sess.RepeatMode == "one" {
+		e.repeatMode = sess.RepeatMode
+		e.cfg.RepeatMode = sess.RepeatMode
+	}
+	isLocal := sess.IsThisDevice
+	e.mu.Unlock()
+	_ = e.cfg.Save()
+	if isLocal {
+		e.SyncOSVolumeNow()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = e.EnsureSendspin(ctx)
+		}()
+	}
+	e.notify()
+}
+
+func (e *Engine) rebuildPlayOrderLocked(keepCurrent bool) {
+	n := len(e.queue)
+	if n == 0 {
+		e.playOrder = nil
+		e.orderPos = -1
+		return
+	}
+	order := make([]int, n)
+	for i := 0; i < n; i++ {
+		order[i] = i
+	}
+	if !e.shuffle {
+		e.playOrder = order
+		if e.queueIndex >= 0 && e.queueIndex < n {
+			e.orderPos = e.queueIndex
+		} else {
+			e.orderPos = 0
+		}
+		return
+	}
+	rand.Shuffle(n, func(i, j int) {
+		order[i], order[j] = order[j], order[i]
+	})
+	if keepCurrent && e.queueIndex >= 0 && e.queueIndex < n {
+		for i, v := range order {
+			if v == e.queueIndex {
+				order[0], order[i] = order[i], order[0]
+				break
+			}
+		}
+		e.orderPos = 0
+	} else if e.orderPos < 0 || e.orderPos >= n {
+		e.orderPos = 0
+	}
+	e.playOrder = order
+}
+
+func (e *Engine) ensurePlayOrderLocked() {
+	if len(e.playOrder) != len(e.queue) {
+		e.rebuildPlayOrderLocked(true)
+	}
 }
 
 // SetTrackLocalCover updates LocalCover for matching tracks in the in-memory queue
@@ -1604,6 +1810,13 @@ func (e *Engine) resolveLocalQueueID(ctx context.Context, forceRefresh bool) (st
 					logging.Debug("PLAY", "disable dont_stop_the_music on %s: %v", pid, derr)
 				} else {
 					logging.Info("PLAY", "disabled server dont_stop_the_music on queue_id=%s", pid)
+				}
+				if rerr := e.maClient.QueueRepeat(ctx, pid, "off"); rerr != nil {
+					logging.Debug("PLAY", "set server repeat=off on %s: %v", pid, rerr)
+				} else {
+					e.mu.Lock()
+					e.repeatOffIDs[pid] = true
+					e.mu.Unlock()
 				}
 			}
 			return pid, nil
@@ -1709,7 +1922,18 @@ func (e *Engine) startCloudTrack(tr store.Track, activePlayer string, gen uint64
 	e.source = src
 	e.state = StateLoading
 	e.expectingStream = true
+	needRepeatOff := e.repeatMode == "off" && !e.repeatOffIDs[queueID]
+	if needRepeatOff {
+		e.repeatOffIDs[queueID] = true
+	}
+	resumeSec := e.pendingResumeSec
+	e.pendingResumeSec = 0
 	e.mu.Unlock()
+	if needRepeatOff {
+		if rerr := e.maClient.QueueRepeat(ctx, queueID, "off"); rerr != nil {
+			logging.Debug("PLAY", "set server repeat=off on %s: %v", queueID, rerr)
+		}
+	}
 	logging.Info("PLAY", "play_media source=%s queue_id=%s track=%q uri=%s", src, queueID, tr.Name, tr.URI)
 	err := e.maClient.PlayMedia(ctx, queueID, tr.URI, "replace")
 	if err != nil && src == "cloud" && isQueueLookupError(err) {
@@ -1771,6 +1995,22 @@ func (e *Engine) startCloudTrack(tr store.Track, activePlayer string, gen uint64
 		e.state = StatePlaying
 	}
 	e.mu.Unlock()
+	if resumeSec > 2 && tr.DurationS > 0 {
+		go func(qid string, pos int, g uint64) {
+			time.Sleep(350 * time.Millisecond)
+			e.mu.Lock()
+			same := e.trackGen == g && e.state != StateStopped
+			e.mu.Unlock()
+			if !same {
+				return
+			}
+			sctx, scancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer scancel()
+			if serr := e.maClient.QueueSeek(sctx, qid, pos); serr != nil {
+				_ = e.maClient.PlayerSeek(sctx, qid, pos)
+			}
+		}(queueID, resumeSec, gen)
+	}
 	_ = e.store.AddPlayHistory(tr.URI, tr.Name, tr.Artist, src)
 	e.notify()
 }
@@ -1783,30 +2023,38 @@ func (e *Engine) advanceOnTrackEnd() {
 	e.mu.Lock()
 	rep := e.repeatMode
 	qLen := len(e.queue)
-	idx := e.queueIndex
-	shuf := e.shuffle
 	if qLen == 0 {
 		e.state = StateStopped
 		e.mu.Unlock()
 		e.notify()
 		return
 	}
+	e.ensurePlayOrderLocked()
 	switch {
 	case rep == "one":
-		// Keep idx
-	case shuf && qLen > 1:
-		idx = rand.Intn(qLen)
-	case idx+1 < qLen:
-		idx++
+		// Keep current index / orderPos
+	case e.orderPos+1 < len(e.playOrder):
+		e.orderPos++
+		e.queueIndex = e.playOrder[e.orderPos]
 	case rep == "all":
-		idx = 0
+		prevIdx := e.queueIndex
+		if e.shuffle && qLen > 1 {
+			e.rebuildPlayOrderLocked(false)
+			if e.playOrder[0] == prevIdx {
+				e.playOrder[0], e.playOrder[1] = e.playOrder[1], e.playOrder[0]
+			}
+		}
+		e.orderPos = 0
+		e.queueIndex = e.playOrder[0]
 	default:
+		// repeat == "off": stop cleanly once the queue / shuffle order finishes.
 		e.state = StateStopped
+		e.posS = 0
+		e.lastShownPosS = 0
 		e.mu.Unlock()
 		e.notify()
 		return
 	}
-	e.queueIndex = idx
 	e.mu.Unlock()
 	e.startCurrentTrack()
 }
@@ -1816,6 +2064,8 @@ func (e *Engine) TogglePlayPause() {
 	st := e.state
 	src := e.source
 	sink := e.sink
+	ap := e.activePlayer
+	res := e.resolvedPlayerID
 	e.mu.Unlock()
 
 	if st == StateStopped {
@@ -1823,6 +2073,11 @@ func (e *Engine) TogglePlayPause() {
 		return
 	}
 	newPaused := st == StatePlaying || st == StateBuffering
+	if !newPaused && src == "cloud" && ap == "" && res == "" {
+		// Do not send raw ClientID to MA; start/re-resolve track properly.
+		e.startCurrentTrack()
+		return
+	}
 	e.mu.Lock()
 	if newPaused {
 		e.state = StatePaused
@@ -1840,15 +2095,17 @@ func (e *Engine) TogglePlayPause() {
 	}
 	if src == "cloud" || src == "remote" {
 		qid := e.currentCloudQueueID()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancel()
-			if newPaused {
-				_ = e.maClient.QueuePause(ctx, qid)
-			} else {
-				_ = e.maClient.QueuePlay(ctx, qid)
-			}
-		}()
+		if qid != "" {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				if newPaused {
+					_ = e.maClient.QueuePause(ctx, qid)
+				} else {
+					_ = e.maClient.QueuePlay(ctx, qid)
+				}
+			}()
+		}
 	}
 	e.notify()
 }
@@ -1864,11 +2121,13 @@ func (e *Engine) Stop() {
 	e.mu.Unlock()
 	if src == "cloud" || src == "remote" {
 		qid := e.currentCloudQueueID()
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = e.maClient.QueueStop(ctx, qid)
-		}()
+		if qid != "" {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = e.maClient.QueueStop(ctx, qid)
+			}()
+		}
 	}
 	e.notify()
 }
@@ -1880,11 +2139,20 @@ func (e *Engine) Next() {
 		e.mu.Unlock()
 		return
 	}
-	if e.shuffle && qLen > 1 {
-		e.queueIndex = rand.Intn(qLen)
+	e.ensurePlayOrderLocked()
+	prevIdx := e.queueIndex
+	if e.orderPos+1 < len(e.playOrder) {
+		e.orderPos++
 	} else {
-		e.queueIndex = (e.queueIndex + 1) % qLen
+		if e.shuffle && qLen > 1 {
+			e.rebuildPlayOrderLocked(false)
+			if e.playOrder[0] == prevIdx {
+				e.playOrder[0], e.playOrder[1] = e.playOrder[1], e.playOrder[0]
+			}
+		}
+		e.orderPos = 0
 	}
+	e.queueIndex = e.playOrder[e.orderPos]
 	e.mu.Unlock()
 	e.startCurrentTrack()
 }
@@ -1896,7 +2164,13 @@ func (e *Engine) Previous() {
 		e.mu.Unlock()
 		return
 	}
-	e.queueIndex = (e.queueIndex + qLen - 1) % qLen
+	e.ensurePlayOrderLocked()
+	if e.orderPos > 0 {
+		e.orderPos--
+	} else {
+		e.orderPos = len(e.playOrder) - 1
+	}
+	e.queueIndex = e.playOrder[e.orderPos]
 	e.mu.Unlock()
 	e.startCurrentTrack()
 }
@@ -1904,8 +2178,13 @@ func (e *Engine) Previous() {
 func (e *Engine) SeekDelta(deltaSec int) {
 	e.mu.Lock()
 	src := e.source
-	if e.durS == 0 && src == "cloud" {
+	if e.durS == 0 && (src == "cloud" || src == "remote") {
 		// Live Radio streams cannot seek.
+		e.mu.Unlock()
+		return
+	}
+	if src == "cloud" && e.activePlayer == "" && e.resolvedPlayerID == "" {
+		// Avoid sending raw ClientID before Sendspin player_id is resolved.
 		e.mu.Unlock()
 		return
 	}
@@ -1985,6 +2264,9 @@ func (e *Engine) SeekDelta(deltaSec int) {
 
 	if src == "cloud" || src == "remote" {
 		qid := e.currentCloudQueueID()
+		if qid == "" {
+			return
+		}
 		go func() {
 			time.Sleep(100 * time.Millisecond)
 			e.mu.Lock()
@@ -2023,9 +2305,6 @@ func (e *Engine) scheduleConfigSave() {
 	e.mu.Lock()
 	if e.volSaveTimer != nil {
 		e.volSaveTimer.Stop()
-	}
-	if e.localSeekTimer != nil {
-		e.localSeekTimer.Stop()
 	}
 	e.volSaveTimer = time.AfterFunc(1*time.Second, func() {
 		_ = e.cfg.Save()
@@ -2181,6 +2460,7 @@ func (e *Engine) ToggleShuffle() {
 	e.mu.Lock()
 	e.shuffle = !e.shuffle
 	e.cfg.Shuffle = e.shuffle
+	e.rebuildPlayOrderLocked(true)
 	e.mu.Unlock()
 	_ = e.cfg.Save()
 	e.notify()
@@ -2197,22 +2477,178 @@ func (e *Engine) CycleRepeat() {
 		e.repeatMode = "off"
 	}
 	e.cfg.RepeatMode = e.repeatMode
+	mode := e.repeatMode
 	e.mu.Unlock()
 	_ = e.cfg.Save()
+	if qid := e.currentCloudQueueID(); qid != "" && e.isOnline() {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = e.maClient.QueueRepeat(ctx, qid, mode)
+		}()
+	}
 	e.notify()
 }
 
 func (e *Engine) SetActivePlayer(playerID, name string) {
+	e.SwitchPlayer(playerID, name, true)
+}
+
+// SwitchPlayer changes the active output target.
+// If transfer is true and a track is currently playing, playback moves to the new target.
+// If transfer is false, any remote speaker keeps playing independently and local playback resets cleanly.
+func (e *Engine) SwitchPlayer(playerID, name string, transfer bool) {
 	e.mu.Lock()
-	e.activePlayer = playerID
-	if name == "" {
+	// Normalize self registrations to "" ("This Device").
+	if playerID != "" && (playerID == e.resolvedPlayerID || playerID == e.cfg.ClientID) {
+		playerID = ""
 		name = "This Device"
 	}
+	if playerID == "" {
+		name = "This Device"
+	} else if name == "" {
+		name = playerID
+	}
+	prevActive := e.activePlayer
+	prevSource := e.source
+	prevQID := prevActive
+	if prevQID == "" {
+		prevQID = e.resolvedPlayerID
+	}
+	wasPlaying := e.state == StatePlaying || e.state == StateBuffering || e.state == StateLoading
+	hasTrack := e.queueIndex >= 0 && e.queueIndex < len(e.queue)
+	var curTrack store.Track
+	if hasTrack {
+		curTrack = e.queue[e.queueIndex]
+	}
+	resumePos := 0
+	if e.durS > 0 {
+		resumePos = e.computeLivePosLocked()
+	}
+	e.activePlayer = playerID
 	e.playerName = name
 	e.cfg.ActivePlayerID = playerID
 	e.cfg.ActivePlayerName = name
+	sameTarget := prevActive == playerID
 	e.mu.Unlock()
+
 	_ = e.cfg.Save()
+	if playerID == "" {
+		e.SyncOSVolumeNow()
+	}
+	if sameTarget {
+		e.notify()
+		return
+	}
+
+	if transfer && hasTrack && wasPlaying {
+		_, gen := e.haltCurrentPlaybackLocked(true)
+		e.mu.Lock()
+		e.lastErr = ""
+		e.state = StateLoading
+		if playerID == "" {
+			e.source = "cloud"
+		} else {
+			e.source = "remote"
+		}
+		e.mu.Unlock()
+		e.notify()
+
+		go func() {
+			// If moving back to This Device and the track is cached locally, play offline immediately.
+			if playerID == "" && e.store != nil {
+				if lt, err := e.store.GetLocalTrack(curTrack.URI); err == nil && lt != nil {
+					if _, serr := os.Stat(lt.FilePath); serr == nil {
+						if (prevSource == "remote" || prevSource == "cloud") && prevQID != "" && e.isOnline() {
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							_ = e.maClient.QueueStop(ctx, prevQID)
+							cancel()
+						}
+						e.mu.Lock()
+						if e.trackGen == gen {
+							e.pendingResumeSec = 0
+							if resumePos > 2 && curTrack.DurationS > 0 {
+								e.pendingResumeSec = resumePos
+							}
+						}
+						e.mu.Unlock()
+						e.startLocalFile(curTrack, lt, gen)
+						return
+					}
+				}
+			}
+
+			// Transfer directly via Music Assistant queue transfer when both sides are MA queues.
+			if (prevSource == "remote" || prevSource == "cloud") && prevQID != "" && e.isOnline() {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				targetQID := playerID
+				if playerID == "" {
+					var rerr error
+					targetQID, rerr = e.resolveLocalQueueID(ctx, false)
+					if rerr != nil || targetQID == "" {
+						logging.Warn("PLAY", "transfer resolve local queue failed (%v), restarting track", rerr)
+						e.startCurrentTrackAt(resumePos)
+						return
+					}
+				}
+				if targetQID != prevQID {
+					e.mu.Lock()
+					if e.trackGen != gen {
+						e.mu.Unlock()
+						return
+					}
+					if playerID == "" {
+						e.source = "cloud"
+						e.expectingStream = true
+						e.awaitingStream = true
+						e.state = StateBuffering
+					} else {
+						e.source = "remote"
+						e.awaitingStream = false
+						e.state = StatePlaying
+					}
+					e.posS = resumePos
+					e.lastShownPosS = resumePos
+					e.mu.Unlock()
+					e.notify()
+
+					if err := e.maClient.QueueTransfer(ctx, prevQID, targetQID, true); err == nil {
+						logging.Info("PLAY", "transferred queue %s -> %s (pos=%ds)", prevQID, targetQID, resumePos)
+						return
+					} else {
+						logging.Warn("PLAY", "QueueTransfer %s -> %s failed (%v), falling back to stop+restart", prevQID, targetQID, err)
+					}
+					_ = e.maClient.QueueStop(ctx, prevQID)
+				}
+			}
+			e.startCurrentTrackAt(resumePos)
+		}()
+		return
+	}
+
+	// Switch Separately: leave remote speaker playing independently, stop local output cleanly.
+	if prevSource == "offline" || prevSource == "sd_local" || prevSource == "cloud" {
+		e.haltCurrentPlaybackLocked(true)
+	}
+	e.mu.Lock()
+	e.state = StateStopped
+	e.source = ""
+	e.queue = nil
+	e.queueIndex = -1
+	e.playOrder = nil
+	e.orderPos = -1
+	e.posS = 0
+	e.lastShownPosS = 0
+	e.seekBasePosS = 0
+	e.durS = 0
+	e.lastErr = ""
+	e.metaValid = false
+	e.wsValid = false
+	e.pendingSeekActive = false
+	e.awaitingStream = false
+	e.expectingStream = false
+	e.mu.Unlock()
 	e.notify()
 }
 

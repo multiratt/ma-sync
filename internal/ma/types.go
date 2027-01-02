@@ -172,8 +172,10 @@ type PlayerState struct {
 	Name          string            `json:"name"`
 	DisplayName   string            `json:"display_name"`
 	Available     bool              `json:"available"`
+	Enabled       bool              `json:"enabled"`
 	Powered       bool              `json:"powered"`
 	PlaybackState string            `json:"playback_state"` // "idle" | "playing" | "paused"
+	State         string            `json:"state"`
 	VolumeLevel   int               `json:"volume_level"`
 	VolumeMuted   bool              `json:"volume_muted"`
 	ActiveQueue   string            `json:"active_source"`
@@ -194,6 +196,7 @@ func (p PlayerState) Label() string {
 
 type QueueItem struct {
 	QueueItemID string      `json:"queue_item_id"`
+	URI         string      `json:"uri"`
 	Name        string      `json:"name"`
 	Duration    float64     `json:"duration"`
 	MediaItem   *TrackItem  `json:"media_item"`
@@ -203,6 +206,8 @@ type QueueItem struct {
 type PlayerQueue struct {
 	QueueID      string     `json:"queue_id"`
 	DisplayName  string     `json:"display_name"`
+	Active       bool       `json:"active"`
+	Available    bool       `json:"available"`
 	State        string     `json:"state"`
 	Shuffle      bool       `json:"shuffle_enabled"`
 	RepeatMode   string     `json:"repeat_mode"`
