@@ -320,11 +320,12 @@ func (a *App) refreshInputLayout() {
 	}
 	swapAB, swapXY := ResolveFaceSwap(a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings)
 	a.input.SwapAB, a.input.SwapXY = swapAB, swapXY
-	sig := fmt.Sprintf("%s|%s|%v|%v|%v|%v", a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, swapAB, swapXY)
+	a.input.SetBindings(a.cfg.ButtonBindings)
+	sig := fmt.Sprintf("%s|%s|%v|%v|%v|%v|%d", a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, swapAB, swapXY, len(a.cfg.ButtonBindings))
 	if sig != a.lastLayoutSig {
 		a.lastLayoutSig = sig
-		logging.Info("UI", "input layout mode=%s device=%q controllers=%v mappings=%v swapAB=%v swapXY=%v",
-			a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, a.input.SwapAB, a.input.SwapXY)
+		logging.Info("UI", "input layout mode=%s device=%q controllers=%v mappings=%v swapAB=%v swapXY=%v customBinds=%d",
+			a.cfg.ButtonLayout, a.cfg.DeviceName, names, mappings, a.input.SwapAB, a.input.SwapXY, len(a.cfg.ButtonBindings))
 	}
 }
 
@@ -395,6 +396,12 @@ func (a *App) Run() error {
 		}
 		if !a.lastUpdateCheck.IsZero() && time.Since(a.lastUpdateCheck) >= 15*time.Minute && !a.updateChecking && !a.updateDL && a.updateModal == nil {
 			a.checkForUpdateAsync(false)
+		}
+		if a.settings != nil && a.settings.captureActionKey != "" && time.Now().After(a.settings.captureDeadline) {
+			a.settings.captureActionKey = ""
+			a.settings.captureActionLabel = ""
+			a.showToast("Bind timed out", colMuted, 2*time.Second)
+			a.markDirty()
 		}
 		if time.Since(a.lastStatusTick) >= 1*time.Second {
 			a.lastStatusTick = time.Now()
@@ -880,6 +887,12 @@ func (a *App) processSDLEvent(ev sdl2.Event, now uint32) {
 	case sdl2.CONTROLLERDEVICEADDED, sdl2.CONTROLLERDEVICEREMOVED:
 		a.display.OpenAllControllers()
 		a.refreshInputLayout()
+	}
+	if a.screen == ScreenSettings && a.settings != nil && a.settings.showButtonBind {
+		if a.interceptButtonBindSDLEvent(ev) {
+			a.dirty = true
+			return
+		}
 	}
 	hasGC := a.display != nil && len(a.display.Controllers) > 0
 	act := a.input.MapEvent(ev, now, hasGC)

@@ -13,6 +13,7 @@ import (
 	"ma-rocknix/internal/logging"
 	"ma-rocknix/internal/store"
 	"ma-rocknix/internal/ui/gfx"
+	"ma-rocknix/internal/ui/sdl2"
 	"ma-rocknix/internal/version"
 )
 
@@ -24,9 +25,20 @@ type settingsState struct {
 	scroll           int
 	showHistory      bool
 	history          []store.SyncHistoryEntry
-	showLogs         bool
-	showSDManager    bool
-	sdQR             image.Image
+	showLogs           bool
+	showSDManager      bool
+	showButtonBind     bool
+	bindCursor         int
+	bindScroll         int
+	captureActionKey   string
+	captureActionLabel string
+	captureDeadline    time.Time
+	testingButtons     bool
+	lastTestRaw        string
+	lastTestMapped     string
+	lastTestAt         time.Time
+	confirmResetBinds  time.Time
+	sdQR               image.Image
 	sdURL            string
 	logLines         []string
 	logTotalBytes    int64
@@ -188,10 +200,15 @@ func (a *App) settingsItems() []settingItem {
 		case "xbox":
 			btnVal = "Xbox / PS"
 		}
+		bindVal := "Auto"
+		if n := len(a.cfg.ButtonBindings); n > 0 {
+			bindVal = fmt.Sprintf("%d custom", n)
+		}
 		return []settingItem{
 			{id: "np_style", label: "Now Playing Style", val: a.npStyleLabel()},
 			{id: "home_layout", label: "Home Screen Layout", val: homeVal},
 			{id: "button_layout", label: "Button Layout (A/B)", val: btnVal},
+			{id: "button_bind", label: "Button Mapping (Bind)", val: bindVal},
 			{id: "screen_off", label: "Auto Pocket Screen-Off", val: scrOff},
 			{id: "pocket_skip", label: "L1/R1 Skip in Pocket Lock", val: onoff(a.cfg.PocketSkipL1R1)},
 			{id: "header_clock", label: "Show Header Clock", val: onoff(a.cfg.ShowHeaderClock)},
@@ -267,8 +284,124 @@ func (a *App) openSDManagerModal() {
 	a.settings.showSDManager = true
 }
 
+func customIsSet(v string) bool {
+	return strings.TrimSpace(v) != ""
+}
+
+func (a *App) interceptButtonBindSDLEvent(ev sdl2.Event) bool {
+	s := a.settings
+	if s == nil || !s.showButtonBind {
+		return false
+	}
+	hasGC := a.display != nil && len(a.display.Controllers) > 0
+	if s.captureActionKey != "" {
+		if ev.Type == sdl2.KEYDOWN && ev.Sym == sdl2.K_ESCAPE {
+			s.captureActionKey = ""
+			s.captureActionLabel = ""
+			a.showToast("Bind cancelled", colMuted, 1500*time.Millisecond)
+			return true
+		}
+		tok, pressed, _ := EventToToken(ev, hasGC)
+		if !pressed || tok == "" {
+			return true
+		}
+		if a.cfg.ButtonBindings == nil {
+			a.cfg.ButtonBindings = map[string]string{}
+		}
+		key := s.captureActionKey
+		lbl := s.captureActionLabel
+		s.captureActionKey = ""
+		s.captureActionLabel = ""
+		swapped := ApplyBindingWithSwap(a.cfg.ButtonBindings, key, tok, a.input.SwapAB, a.input.SwapXY)
+		a.refreshInputLayout()
+		_ = a.cfg.Save()
+		if swapped != "" {
+			swLbl := swapped
+			if sp, ok := BindSpecByKey(swapped); ok {
+				swLbl = sp.Label
+			}
+			a.showToast(fmt.Sprintf("Swapped %s <-> %s", lbl, swLbl), colAccent, 2500*time.Millisecond)
+		} else {
+			a.showToast(fmt.Sprintf("Bound %s -> %s", lbl, HumanTokenLabel(tok)), colSuccess, 2*time.Second)
+		}
+		return true
+	}
+	if s.testingButtons {
+		if ev.Type == sdl2.KEYDOWN && ev.Sym == sdl2.K_ESCAPE {
+			s.testingButtons = false
+			return true
+		}
+		tok, pressed, _ := EventToToken(ev, hasGC)
+		if !pressed || tok == "" {
+			return true
+		}
+		mapped := a.input.MapEvent(ev, 0, hasGC)
+		mappedName := ActionDisplayName(mapped)
+		if mapped == ActionBack && time.Since(s.lastTestAt) < 500*time.Millisecond && s.lastTestMapped == "Back (B)" {
+			s.testingButtons = false
+			return true
+		}
+		s.lastTestRaw = HumanTokenLabel(tok) + " [" + tok + "]"
+		s.lastTestMapped = mappedName
+		s.lastTestAt = time.Now()
+		return true
+	}
+	return false
+}
+
 func (a *App) handleSettings(act Action) {
 	s := a.settings
+	if s.showButtonBind {
+		if s.captureActionKey != "" || s.testingButtons {
+			return
+		}
+		total := len(BindActionSpecs)
+		switch act {
+		case ActionBack:
+			_ = a.cfg.Save()
+			s.showButtonBind = false
+		case ActionUp:
+			if total > 0 {
+				s.bindCursor = (s.bindCursor + total - 1) % total
+			}
+		case ActionDown:
+			if total > 0 {
+				s.bindCursor = (s.bindCursor + 1) % total
+			}
+		case ActionConfirm:
+			if s.bindCursor >= 0 && s.bindCursor < total {
+				spec := BindActionSpecs[s.bindCursor]
+				s.captureActionKey = spec.Key
+				s.captureActionLabel = spec.Label
+				s.captureDeadline = time.Now().Add(5 * time.Second)
+			}
+		case ActionX:
+			if s.bindCursor >= 0 && s.bindCursor < total {
+				spec := BindActionSpecs[s.bindCursor]
+				delete(a.cfg.ButtonBindings, spec.Key)
+				a.refreshInputLayout()
+				_ = a.cfg.Save()
+				a.showToast("Reset "+spec.Label+" to Auto", colMuted, 1800*time.Millisecond)
+			}
+		case ActionY:
+			s.testingButtons = true
+			s.lastTestRaw = ""
+			s.lastTestMapped = ""
+			s.lastTestAt = time.Time{}
+		case ActionStart:
+			if !s.confirmResetBinds.IsZero() && time.Since(s.confirmResetBinds) < 3*time.Second {
+				a.cfg.ButtonBindings = map[string]string{}
+				s.confirmResetBinds = time.Time{}
+				a.refreshInputLayout()
+				_ = a.cfg.Save()
+				a.showToast("All buttons reset to Auto", colSuccess, 2*time.Second)
+			} else {
+				s.confirmResetBinds = time.Now()
+				a.showToast("Press Start again to reset all to Auto", colWarn, 2500*time.Millisecond)
+			}
+		}
+		return
+	}
 	if s.showSDManager {
 		switch act {
 		case ActionBack:
@@ -446,6 +579,16 @@ func (a *App) activateSetting(id string) {
 			a.cfg.ButtonLayout = "auto"
 		}
 		a.refreshInputLayout()
+	case "button_bind":
+		s := a.settings
+		s.showButtonBind = true
+		s.bindCursor = 0
+		s.bindScroll = 0
+		s.captureActionKey = ""
+		s.captureActionLabel = ""
+		s.testingButtons = false
+		s.confirmResetBinds = time.Time{}
+		return
 	case "screen_off":
 		switch a.cfg.AutoScreenOffSec {
 		case 0:
@@ -533,6 +676,89 @@ func (a *App) activateSetting(id string) {
 
 func (a *App) renderSettings(c *gfx.Canvas) {
 	s := a.settings
+	if s.showButtonBind {
+		a.drawHeader("Button Mapping (Bind)")
+		ctrlName := "Keyboard / Default"
+		if a.display != nil && len(a.display.ControllerNames) > 0 {
+			ctrlName = strings.Join(a.display.ControllerNames, ", ")
+		}
+		c.FillRoundRect(16, 50, c.W-32, 34, 7, colPanel)
+		c.StrokeRoundRect(16, 50, c.W-32, 34, 7, colBorder)
+		c.DrawTextClipped(26, 72, c.W-52, fmt.Sprintf("Pad: %s  |  Layout: %s  |  Custom: %d", ctrlName, strings.ToUpper(a.cfg.ButtonLayout), len(a.cfg.ButtonBindings)), 11, false, colAccent)
+
+		bot := a.bottomInset()
+		topY := 92
+		availH := c.H - topY - bot - 6
+		vis := maxInt(4, availH/34)
+		rowH := availH / vis
+		if s.bindCursor < s.bindScroll {
+			s.bindScroll = s.bindCursor
+		}
+		if s.bindCursor >= s.bindScroll+vis {
+			s.bindScroll = s.bindCursor - vis + 1
+		}
+		end := minInt(len(BindActionSpecs), s.bindScroll+vis)
+		for i := s.bindScroll; i < end; i++ {
+			spec := BindActionSpecs[i]
+			y := topY + (i-s.bindScroll)*rowH
+			sel := i == s.bindCursor
+			bg := colCard
+			if sel {
+				bg = colCardSel
+			}
+			c.FillRoundRect(16, y, c.W-32, rowH-4, 6, bg)
+			if sel {
+				c.StrokeRoundRect(16, y, c.W-32, rowH-4, 6, colAccent)
+			}
+			c.DrawTextClipped(28, y+rowH/2+3, c.W-240, spec.Label, 12, true, colText)
+			valCol := colMuted
+			valTxt := "Auto (" + HumanTokenLabel(DefaultTokenForAction(spec.Key, a.input.SwapAB, a.input.SwapXY)) + ")"
+			if custom := strings.TrimSpace(a.cfg.ButtonBindings[spec.Key]); custom != "" {
+				valTxt = "Custom: " + HumanTokenLabel(custom)
+				valCol = colAccent
+			}
+			tw := a.fonts.MeasureWidth(valTxt, 11.5, customIsSet(a.cfg.ButtonBindings[spec.Key]))
+			c.DrawText(c.W-28-tw, y+rowH/2+3, valTxt, 11.5, customIsSet(a.cfg.ButtonBindings[spec.Key]), valCol)
+		}
+
+		if s.captureActionKey != "" {
+			c.FillRect(0, 0, c.W, c.H, colOverlay)
+			mw := minInt(460, c.W-40)
+			mh := 148
+			mx := (c.W - mw) / 2
+			my := (c.H - mh) / 2
+			rem := int(time.Until(s.captureDeadline).Seconds()) + 1
+			if rem < 1 {
+				rem = 1
+			}
+			c.FillRoundRect(mx, my, mw, mh, 12, colPanel)
+			c.StrokeRoundRect(mx, my, mw, mh, 12, colAccent)
+			c.DrawTextClipped(mx+20, my+34, mw-40, "Bind Button: "+s.captureActionLabel, 15.5, true, colAccent)
+			c.DrawTextClipped(mx+20, my+68, mw-40, "Press the physical button you want to use...", 12, false, colText)
+			c.DrawTextClipped(mx+20, my+98, mw-40, fmt.Sprintf("Auto-swaps if already assigned  ·  Timeout: %ds", rem), 11, false, colWarn)
+			c.DrawTextClipped(mx+20, my+126, mw-40, "Wait 5s or press Esc to cancel", 10.5, false, colMuted)
+		} else if s.testingButtons {
+			c.FillRect(0, 0, c.W, c.H, colOverlay)
+			mw := minInt(460, c.W-40)
+			mh := 156
+			mx := (c.W - mw) / 2
+			my := (c.H - mh) / 2
+			c.FillRoundRect(mx, my, mw, mh, 12, colPanel)
+			c.StrokeRoundRect(mx, my, mw, mh, 12, colSuccess)
+			c.DrawTextClipped(mx+20, my+34, mw-40, "Button Tester", 16, true, colSuccess)
+			raw := s.lastTestRaw
+			mapped := s.lastTestMapped
+			if raw == "" {
+				raw = "Press any button on your handheld..."
+				mapped = "-"
+			}
+			c.DrawTextClipped(mx+20, my+72, mw-40, "Raw Input: "+raw, 12, true, colText)
+			c.DrawTextClipped(mx+20, my+100, mw-40, "Mapped Action: "+mapped, 12, true, colAccent)
+			c.DrawTextClipped(mx+20, my+132, mw-40, "Double-press Back (B) or Esc to exit", 10.5, false, colMuted)
+		}
+		a.drawFooter("A: Bind  X: Reset Item  Y: Test Buttons  Start: Reset All  B: Save & Back")
+		return
+	}
 	if s.showSDManager {
 		a.drawHeader("SD Card Music Manager")
 		stats, _ := a.store.GetCacheStats()

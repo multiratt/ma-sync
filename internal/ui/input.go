@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 
 	"ma-rocknix/internal/ui/sdl2"
@@ -29,15 +31,342 @@ const (
 	ActionQuit
 )
 
+type BindActionSpec struct {
+	Key    string
+	Label  string
+	Action Action
+}
+
+// BindActionSpecs defines the 13 user-remappable UI/navigation buttons.
+var BindActionSpecs = []BindActionSpec{
+	{Key: "confirm", Label: "Confirm (A)", Action: ActionConfirm},
+	{Key: "back", Label: "Back (B)", Action: ActionBack},
+	{Key: "x", Label: "Action X (Fav / Sync)", Action: ActionX},
+	{Key: "y", Label: "Action Y (Pin / Player)", Action: ActionY},
+	{Key: "l1", Label: "L1 (Prev / Tab Left)", Action: ActionL1},
+	{Key: "r1", Label: "R1 (Next / Tab Right)", Action: ActionR1},
+	{Key: "start", Label: "Start (Queue / Controls)", Action: ActionStart},
+	{Key: "select", Label: "Select (Repeat / Settings)", Action: ActionSelect},
+	{Key: "guide", Label: "Menu / Guide (Pocket Lock)", Action: ActionGuide},
+	{Key: "up", Label: "D-Pad Up", Action: ActionUp},
+	{Key: "down", Label: "D-Pad Down", Action: ActionDown},
+	{Key: "left", Label: "D-Pad Left", Action: ActionLeft},
+	{Key: "right", Label: "D-Pad Right", Action: ActionRight},
+}
+
+func BindSpecByKey(key string) (BindActionSpec, bool) {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, s := range BindActionSpecs {
+		if s.Key == k {
+			return s, true
+		}
+	}
+	return BindActionSpec{}, false
+}
+
+func ActionDisplayName(act Action) string {
+	switch act {
+	case ActionConfirm:
+		return "Confirm (A)"
+	case ActionBack:
+		return "Back (B)"
+	case ActionX:
+		return "Action X"
+	case ActionY:
+		return "Action Y"
+	case ActionL1:
+		return "L1"
+	case ActionR1:
+		return "R1"
+	case ActionStart:
+		return "Start"
+	case ActionSelect:
+		return "Select"
+	case ActionGuide:
+		return "Menu / Guide"
+	case ActionUp:
+		return "D-Pad Up"
+	case ActionDown:
+		return "D-Pad Down"
+	case ActionLeft:
+		return "D-Pad Left"
+	case ActionRight:
+		return "D-Pad Right"
+	case ActionVolUp:
+		return "Volume Up"
+	case ActionVolDown:
+		return "Volume Down"
+	case ActionMute:
+		return "Mute"
+	default:
+		return "Unmapped"
+	}
+}
+
+func controllerButtonToToken(btn uint8) string {
+	switch btn {
+	case sdl2.CONTROLLER_BUTTON_A:
+		return "gc:a"
+	case sdl2.CONTROLLER_BUTTON_B:
+		return "gc:b"
+	case sdl2.CONTROLLER_BUTTON_X:
+		return "gc:x"
+	case sdl2.CONTROLLER_BUTTON_Y:
+		return "gc:y"
+	case sdl2.CONTROLLER_BUTTON_BACK:
+		return "gc:back"
+	case sdl2.CONTROLLER_BUTTON_GUIDE:
+		return "gc:guide"
+	case sdl2.CONTROLLER_BUTTON_START:
+		return "gc:start"
+	case sdl2.CONTROLLER_BUTTON_LEFTSTICK:
+		return "gc:l3"
+	case sdl2.CONTROLLER_BUTTON_RIGHTSTICK:
+		return "gc:r3"
+	case sdl2.CONTROLLER_BUTTON_LEFTSHOULDER:
+		return "gc:l1"
+	case sdl2.CONTROLLER_BUTTON_RIGHTSHOULDER:
+		return "gc:r1"
+	case sdl2.CONTROLLER_BUTTON_DPAD_UP:
+		return "gc:dpup"
+	case sdl2.CONTROLLER_BUTTON_DPAD_DOWN:
+		return "gc:dpdown"
+	case sdl2.CONTROLLER_BUTTON_DPAD_LEFT:
+		return "gc:dpleft"
+	case sdl2.CONTROLLER_BUTTON_DPAD_RIGHT:
+		return "gc:dpright"
+	}
+	return ""
+}
+
+// EventToToken converts a raw SDL2 event into a canonical binding token.
+func EventToToken(ev sdl2.Event, hasGC bool) (tok string, pressed bool, isUp bool) {
+	switch ev.Type {
+	case sdl2.CONTROLLERBUTTONDOWN:
+		t := controllerButtonToToken(ev.Button)
+		return t, t != "", false
+	case sdl2.CONTROLLERBUTTONUP:
+		t := controllerButtonToToken(ev.Button)
+		return t, false, t != ""
+	case sdl2.CONTROLLERAXISMOTION:
+		if ev.Axis == sdl2.CONTROLLER_AXIS_TRIGGERLEFT {
+			if ev.Value > 16000 {
+				return "gc:l2", true, false
+			}
+			if ev.Value < 8000 {
+				return "gc:l2", false, true
+			}
+		} else if ev.Axis == sdl2.CONTROLLER_AXIS_TRIGGERRIGHT {
+			if ev.Value > 16000 {
+				return "gc:r2", true, false
+			}
+			if ev.Value < 8000 {
+				return "gc:r2", false, true
+			}
+		}
+	case sdl2.JOYBUTTONDOWN:
+		if !hasGC {
+			return fmt.Sprintf("joy:%d", ev.Button), true, false
+		}
+	case sdl2.JOYBUTTONUP:
+		if !hasGC {
+			return fmt.Sprintf("joy:%d", ev.Button), false, true
+		}
+	case sdl2.JOYHATMOTION:
+		if !hasGC {
+			val := uint8(ev.Value)
+			switch {
+			case val&sdl2.HAT_UP != 0:
+				return "hat:up", true, false
+			case val&sdl2.HAT_DOWN != 0:
+				return "hat:down", true, false
+			case val&sdl2.HAT_LEFT != 0:
+				return "hat:left", true, false
+			case val&sdl2.HAT_RIGHT != 0:
+				return "hat:right", true, false
+			}
+		}
+	case sdl2.KEYDOWN:
+		return fmt.Sprintf("key:%d", ev.Sym), ev.Repeat == 0, false
+	case sdl2.KEYUP:
+		return fmt.Sprintf("key:%d", ev.Sym), false, true
+	}
+	return "", false, false
+}
+
+// DefaultTokenForAction returns the default SDL GameController token for a bindable action key.
+func DefaultTokenForAction(key string, swapAB, swapXY bool) string {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "confirm":
+		if swapAB {
+			return "gc:b"
+		}
+		return "gc:a"
+	case "back":
+		if swapAB {
+			return "gc:a"
+		}
+		return "gc:b"
+	case "x":
+		if swapXY {
+			return "gc:y"
+		}
+		return "gc:x"
+	case "y":
+		if swapXY {
+			return "gc:x"
+		}
+		return "gc:y"
+	case "l1":
+		return "gc:l1"
+	case "r1":
+		return "gc:r1"
+	case "start":
+		return "gc:start"
+	case "select":
+		return "gc:back"
+	case "guide":
+		return "gc:guide"
+	case "up":
+		return "gc:dpup"
+	case "down":
+		return "gc:dpdown"
+	case "left":
+		return "gc:dpleft"
+	case "right":
+		return "gc:dpright"
+	default:
+		return ""
+	}
+}
+
+func EffectiveTokenForAction(bindings map[string]string, key string, swapAB, swapXY bool) string {
+	if bindings != nil {
+		if raw := strings.ToLower(strings.TrimSpace(bindings[key])); raw != "" {
+			return raw
+		}
+	}
+	return DefaultTokenForAction(key, swapAB, swapXY)
+}
+
+func HumanTokenLabel(tok string) string {
+	t := strings.ToLower(strings.TrimSpace(tok))
+	switch t {
+	case "gc:a":
+		return "SDL A"
+	case "gc:b":
+		return "SDL B"
+	case "gc:x":
+		return "SDL X"
+	case "gc:y":
+		return "SDL Y"
+	case "gc:l1":
+		return "L1"
+	case "gc:r1":
+		return "R1"
+	case "gc:l2":
+		return "L2"
+	case "gc:r2":
+		return "R2"
+	case "gc:l3":
+		return "L3"
+	case "gc:r3":
+		return "R3"
+	case "gc:start":
+		return "Start"
+	case "gc:back":
+		return "Select"
+	case "gc:guide":
+		return "Menu / Guide"
+	case "gc:dpup":
+		return "D-Pad Up"
+	case "gc:dpdown":
+		return "D-Pad Down"
+	case "gc:dpleft":
+		return "D-Pad Left"
+	case "gc:dpright":
+		return "D-Pad Right"
+	case "hat:up":
+		return "Hat Up"
+	case "hat:down":
+		return "Hat Down"
+	case "hat:left":
+		return "Hat Left"
+	case "hat:right":
+		return "Hat Right"
+	}
+	if strings.HasPrefix(t, "joy:") {
+		return "Joy Btn " + strings.TrimPrefix(t, "joy:")
+	}
+	if strings.HasPrefix(t, "key:") {
+		sym := strings.TrimPrefix(t, "key:")
+		if n, err := strconv.Atoi(sym); err == nil {
+			if n >= 32 && n <= 126 {
+				return fmt.Sprintf("Key '%c'", rune(n))
+			}
+		}
+		return "Key " + sym
+	}
+	if t == "" {
+		return "None"
+	}
+	return tok
+}
+
+// ApplyBindingWithSwap sets bindings[targetKey] = newTok. If another action already uses newTok,
+// the two actions are swapped cleanly so Confirm/Back are never silently dropped.
+func ApplyBindingWithSwap(bindings map[string]string, targetKey, newTok string, swapAB, swapXY bool) (swappedWith string) {
+	if bindings == nil {
+		return ""
+	}
+	target := strings.ToLower(strings.TrimSpace(targetKey))
+	tok := strings.ToLower(strings.TrimSpace(newTok))
+	if target == "" || tok == "" {
+		return ""
+	}
+	oldTok := EffectiveTokenForAction(bindings, target, swapAB, swapXY)
+	for _, spec := range BindActionSpecs {
+		if spec.Key == target {
+			continue
+		}
+		if EffectiveTokenForAction(bindings, spec.Key, swapAB, swapXY) == tok {
+			if oldTok != "" {
+				bindings[spec.Key] = oldTok
+			}
+			swappedWith = spec.Key
+			break
+		}
+	}
+	bindings[target] = tok
+	return swappedWith
+}
+
 type InputMapper struct {
-	SwapAB      bool
-	SwapXY      bool
-	heldAction  Action
-	heldSinceMS uint32
-	lastRepMS   uint32
-	lastHat     uint8
-	axisXState  int
-	axisYState  int
+	SwapAB        bool
+	SwapXY        bool
+	Bindings      map[string]string
+	tokenToAction map[string]Action
+	l2Pressed     bool
+	r2Pressed     bool
+	heldAction    Action
+	heldSinceMS   uint32
+	lastRepMS     uint32
+	lastHat       uint8
+	axisXState    int
+	axisYState    int
+}
+
+func (m *InputMapper) SetBindings(raw map[string]string) {
+	m.Bindings = make(map[string]string, len(raw))
+	m.tokenToAction = make(map[string]Action, len(raw))
+	for _, spec := range BindActionSpecs {
+		tok := strings.ToLower(strings.TrimSpace(raw[spec.Key]))
+		if tok == "" {
+			continue
+		}
+		m.Bindings[spec.Key] = tok
+		m.tokenToAction[tok] = spec.Action
+	}
 }
 
 func isPositionalMapping(names, mappings []string) bool {
@@ -107,9 +436,64 @@ const (
 )
 
 func (m *InputMapper) MapEvent(ev sdl2.Event, nowMS uint32, hasGC bool) Action {
-	switch ev.Type {
-	case sdl2.QUIT:
+	if ev.Type == sdl2.QUIT {
 		return ActionQuit
+	}
+
+	// Handle L2/R2 trigger press edges once per pull.
+	if ev.Type == sdl2.CONTROLLERAXISMOTION {
+		if ev.Axis == sdl2.CONTROLLER_AXIS_TRIGGERLEFT {
+			if ev.Value > 16000 && !m.l2Pressed {
+				m.l2Pressed = true
+				if act, ok := m.tokenToAction["gc:l2"]; ok {
+					m.trackHold(act, nowMS)
+					return act
+				}
+			} else if ev.Value < 8000 && m.l2Pressed {
+				m.l2Pressed = false
+				if act, ok := m.tokenToAction["gc:l2"]; ok && m.heldAction == act {
+					m.heldAction = ActionNone
+				}
+			}
+			return ActionNone
+		}
+		if ev.Axis == sdl2.CONTROLLER_AXIS_TRIGGERRIGHT {
+			if ev.Value > 16000 && !m.r2Pressed {
+				m.r2Pressed = true
+				if act, ok := m.tokenToAction["gc:r2"]; ok {
+					m.trackHold(act, nowMS)
+					return act
+				}
+			} else if ev.Value < 8000 && m.r2Pressed {
+				m.r2Pressed = false
+				if act, ok := m.tokenToAction["gc:r2"]; ok && m.heldAction == act {
+					m.heldAction = ActionNone
+				}
+			}
+			return ActionNone
+		}
+	}
+
+	// Check custom user button bindings before falling back to Auto/Preset mapping.
+	if len(m.tokenToAction) > 0 {
+		if tok, pressed, isUp := EventToToken(ev, hasGC); tok != "" {
+			if act, ok := m.tokenToAction[tok]; ok {
+				if ev.Type == sdl2.JOYHATMOTION {
+					m.lastHat = uint8(ev.Value)
+				}
+				if pressed {
+					m.trackHold(act, nowMS)
+					return act
+				}
+				if isUp && m.heldAction == act {
+					m.heldAction = ActionNone
+				}
+				return ActionNone
+			}
+		}
+	}
+
+	switch ev.Type {
 	case sdl2.KEYDOWN:
 		act := mapKey(ev.Sym)
 		if act != ActionNone && ev.Repeat == 0 {

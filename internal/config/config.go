@@ -55,8 +55,9 @@ type Config struct {
 
 	HomeLayout        string `json:"home_layout"`         // "grid" | "list"
 	NowPlayingStyle   string `json:"now_playing_style,omitempty"` // "classic" | "full_art"
-	ButtonLayout      string `json:"button_layout"`       // "auto" | "nintendo" | "xbox"
-	CustomMenuKeycode int    `json:"custom_menu_keycode"` // 0 = Auto all special keys
+	ButtonLayout      string            `json:"button_layout"`              // "auto" | "nintendo" | "xbox"
+	ButtonBindings    map[string]string `json:"button_bindings,omitempty"`  // actionKey -> token ("gc:b", "joy:2", "key:102", ...)
+	CustomMenuKeycode int               `json:"custom_menu_keycode"`        // 0 = Auto all special keys
 	ShowHeaderClock   bool   `json:"show_header_clock"`
 	ShowHeaderBattery bool   `json:"show_header_battery"`
 	AutoScreenOffSec  int    `json:"auto_screen_off_sec"` // 0, 30, 60, 120
@@ -159,6 +160,7 @@ func Default(appDir string) *Config {
 		HomeLayout:        "grid",
 		NowPlayingStyle:   DefaultNowPlayingStyle,
 		ButtonLayout:      "auto",
+		ButtonBindings:    map[string]string{},
 		CustomMenuKeycode: 0,
 		ShowHeaderClock:   true,
 		ShowHeaderBattery: true,
@@ -249,6 +251,19 @@ func (c *Config) normalize() {
 	case "nintendo", "xbox":
 	default:
 		c.ButtonLayout = "auto"
+	}
+	if c.ButtonBindings == nil {
+		c.ButtonBindings = map[string]string{}
+	} else {
+		cleaned := make(map[string]string, len(c.ButtonBindings))
+		for k, v := range c.ButtonBindings {
+			nk := strings.ToLower(strings.TrimSpace(k))
+			nv := strings.ToLower(strings.TrimSpace(v))
+			if nk != "" && nv != "" {
+				cleaned[nk] = nv
+			}
+		}
+		c.ButtonBindings = cleaned
 	}
 	if c.CustomMenuKeycode < 0 {
 		c.CustomMenuKeycode = 0

@@ -282,6 +282,134 @@ func TestV090UpdateModalHomeOrderSettingsSpeakersAndSessionPicker(t *testing.T) 
 	app.render()
 }
 
+func TestCustomButtonBindingSwapTriggersAndCaptureUI(t *testing.T) {
+	// 1. Smart Auto-Swap on X <-> Y and Confirm <-> Back
+	binds := map[string]string{}
+	sw := ApplyBindingWithSwap(binds, "x", "gc:y", false, false)
+	if sw != "y" || binds["x"] != "gc:y" || binds["y"] != "gc:x" {
+		t.Fatalf("expected X<->Y swap, got swapped=%q binds=%+v", sw, binds)
+	}
+	sw2 := ApplyBindingWithSwap(binds, "confirm", "gc:b", false, false)
+	if sw2 != "back" || binds["confirm"] != "gc:b" || binds["back"] != "gc:a" {
+		t.Fatalf("expected Confirm<->Back swap, got swapped=%q binds=%+v", sw2, binds)
+	}
+
+	// 2. InputMapper honours custom GC, L2/R2 trigger edges, raw joy, hat, and keyboard bindings
+	m := InputMapper{}
+	binds["l1"] = "gc:l2"
+	binds["r1"] = "gc:r2"
+	binds["guide"] = "joy:9"
+	binds["up"] = "hat:up"
+	binds["start"] = "key:107" // 'k'
+	m.SetBindings(binds)
+
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_B}, 10, true); got != ActionConfirm {
+		t.Fatalf("expected custom gc:b -> ActionConfirm, got %v", got)
+	}
+	// Trigger fires once on pull, not repeated until released < 8000
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERAXISMOTION, Axis: sdl2.CONTROLLER_AXIS_TRIGGERLEFT, Value: 24000}, 20, true); got != ActionL1 {
+		t.Fatalf("expected L2 pull -> ActionL1, got %v", got)
+	}
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERAXISMOTION, Axis: sdl2.CONTROLLER_AXIS_TRIGGERLEFT, Value: 26000}, 30, true); got != ActionNone {
+		t.Fatalf("expected held L2 not to re-fire, got %v", got)
+	}
+	_ = m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERAXISMOTION, Axis: sdl2.CONTROLLER_AXIS_TRIGGERLEFT, Value: 0}, 40, true)
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERAXISMOTION, Axis: sdl2.CONTROLLER_AXIS_TRIGGERLEFT, Value: 24000}, 50, true); got != ActionL1 {
+		t.Fatalf("expected L2 pull after release -> ActionL1, got %v", got)
+	}
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.CONTROLLERAXISMOTION, Axis: sdl2.CONTROLLER_AXIS_TRIGGERRIGHT, Value: 24000}, 60, true); got != ActionR1 {
+		t.Fatalf("expected R2 pull -> ActionR1, got %v", got)
+	}
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.JOYBUTTONDOWN, Button: 9}, 70, false); got != ActionGuide {
+		t.Fatalf("expected custom joy:9 -> ActionGuide, got %v", got)
+	}
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.JOYHATMOTION, Value: int16(sdl2.HAT_UP)}, 80, false); got != ActionUp {
+		t.Fatalf("expected custom hat:up -> ActionUp, got %v", got)
+	}
+	if got := m.MapEvent(sdl2.Event{Type: sdl2.KEYDOWN, Sym: 107}, 90, true); got != ActionStart {
+		t.Fatalf("expected custom key:107 -> ActionStart, got %v", got)
+	}
+
+	// 3. Settings UI: open Button Mapping, capture, render capture/tester, reset single & all
+	dir := t.TempDir()
+	cfg := config.Default(dir)
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cli := ma.NewClient("", "", false)
+	off := offline.NewManager(cfg, st, cli)
+	eng := audio.NewEngine(cfg, st, cli, off.IsOnline)
+	defer eng.Close()
+	app, err := NewApp(cfg, st, cli, off, eng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.stopPhoneServer()
+
+	app.openSettings()
+	app.settings.tab = 2
+	found := false
+	for _, it := range app.settingsItems() {
+		if it.id == "button_bind" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("missing button_bind item in Display & Input settings tab")
+	}
+	app.activateSetting("button_bind")
+	if !app.settings.showButtonBind {
+		t.Fatal("expected showButtonBind=true")
+	}
+	app.render()
+
+	// Capture Action X -> SDL Y (auto-swaps X<->Y)
+	app.settings.bindCursor = 2 // x
+	app.handleSettings(ActionConfirm)
+	if app.settings.captureActionKey != "x" {
+		t.Fatalf("expected captureActionKey=x, got %q", app.settings.captureActionKey)
+	}
+	app.render()
+	// Release event must be ignored during capture
+	_ = app.interceptButtonBindSDLEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONUP, Button: sdl2.CONTROLLER_BUTTON_A})
+	if app.settings.captureActionKey != "x" {
+		t.Fatal("button release event should not finish capture")
+	}
+	// Press SDL Y -> completes bind and swaps
+	_ = app.interceptButtonBindSDLEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_Y})
+	if app.settings.captureActionKey != "" || cfg.ButtonBindings["x"] != "gc:y" {
+		t.Fatalf("capture failed: key=%q binds=%+v", app.settings.captureActionKey, cfg.ButtonBindings)
+	}
+
+	// Button tester overlay
+	app.handleSettings(ActionY)
+	if !app.settings.testingButtons {
+		t.Fatal("expected testingButtons=true")
+	}
+	_ = app.interceptButtonBindSDLEvent(sdl2.Event{Type: sdl2.CONTROLLERBUTTONDOWN, Button: sdl2.CONTROLLER_BUTTON_X})
+	app.render()
+	_ = app.interceptButtonBindSDLEvent(sdl2.Event{Type: sdl2.KEYDOWN, Sym: sdl2.K_ESCAPE})
+	if app.settings.testingButtons {
+		t.Fatal("expected Esc to exit button tester")
+	}
+
+	// Reset single item (ActionX)
+	app.handleSettings(ActionX)
+	if _, exists := cfg.ButtonBindings["x"]; exists {
+		t.Fatalf("expected ActionX to reset selected item binding, got %+v", cfg.ButtonBindings)
+	}
+
+	// Reset all (ActionStart twice)
+	app.handleSettings(ActionStart)
+	app.handleSettings(ActionStart)
+	if len(cfg.ButtonBindings) != 0 {
+		t.Fatalf("expected double Start to clear all bindings, got %+v", cfg.ButtonBindings)
+	}
+}
+
 func TestResolveFaceSwapRG353VDualSense(t *testing.T) {
 	// Test exact SDL gamecontrollerdb mapping from Anbernic RG353V on ROCKNIX InputPlumber
 	swapAB, swapXY := ResolveFaceSwap(

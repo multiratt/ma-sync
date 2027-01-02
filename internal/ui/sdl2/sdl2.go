@@ -79,8 +79,10 @@ const (
 	CONTROLLER_BUTTON_DPAD_RIGHT    uint8 = 14
 
 	// SDL_GameControllerAxis values
-	CONTROLLER_AXIS_LEFTX uint8 = 0
-	CONTROLLER_AXIS_LEFTY uint8 = 1
+	CONTROLLER_AXIS_LEFTX        uint8 = 0
+	CONTROLLER_AXIS_LEFTY        uint8 = 1
+	CONTROLLER_AXIS_TRIGGERLEFT  uint8 = 4
+	CONTROLLER_AXIS_TRIGGERRIGHT uint8 = 5
 
 	// SDL_Keycode values
 	K_RETURN     int32 = '\r'
